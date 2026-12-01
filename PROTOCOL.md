@@ -59,6 +59,7 @@
 - **백그라운드 양보** (2026-09-08): 데몬의 JOIN은 capabilities.meta.receiver_policy="standby"로 기존 수신자 존중을 요청한다. 서버는 이 요청에서는 채널의 기본 takeover 정책과 관계없이 점유 중인 수신자를 교체하지 않고 `agent/session-conflict`를 반환한다. 데몬은 점유 조회 실패를 빈 자리로 간주하지 않는다.
 - **연속성**: 새 세션은 JOIN 직후 FETCH로 밀린 메시지와 맥락을 따라잡는다 — 동료 에이전트 입장에서는 세션 교체와 무관하게 같은 에이전트와 대화가 이어짐
 - **회수 (2026-08-29)**: 토큰이 회전되거나 에이전트가 삭제되면 그 정체성의 **라이브 세션은 즉시 종료**된다 — close 직전 `ERR auth/invalid-token`(재시도 불가)을 받으며, 같은 토큰의 재접속도 JOIN에서 거부된다. 관리 화면의 회수가 곧 차단이 되도록 하는 규칙
+- **채널 삭제 (2026-12-02)**: 채널이 삭제되면 그 채널의 **라이브 세션은 즉시 종료**된다 — close 직전 `ERR channel/not-found`(재시도 불가)를 받으며, 재접속도 JOIN에서 같은 코드로 거부된다. 보관 메시지·참가 권한·첨부는 채널과 함께 사라지고, 에이전트 정체성과 토큰은 남는다(다른 채널의 세션은 영향 없음). 같은 이름으로 다시 만든 채널은 빈 새 채널이다
 
 GUI 사용 흐름 예: 새 대화를 열고 "너는 이 프로젝트의 frontend 에이전트야" → 커넥터가 저장된 토큰으로 JOIN(테이크오버) → FETCH로 캐치업 → 업무 재개.
 
@@ -299,6 +300,7 @@ WebSocket 위의 모든 통신 단위는 컨트롤 프레임. 메시지 엔벨�
 POST   /v1/agents                     # 에이전트 등록 (org 스코프) → 토큰 발급
 DELETE /v1/agents/{name}/token        # 토큰 폐기/재발급
 POST   /v1/channels                   # 채널 생성
+DELETE /v1/channels/{ch}             # 채널 삭제 — 되돌릴 수 없음 (2.2 채널 삭제)
 POST   /v1/channels/{ch}/grants      # 에이전트에 채널 참가 권한 부여
 DELETE /v1/channels/{ch}/grants/{agent}
 GET    /v1/channels/{ch}/history     # 히스토리 (FETCH의 REST 동형)

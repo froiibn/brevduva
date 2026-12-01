@@ -64,6 +64,7 @@ Identifier rule: `[a-z0-9-]{1,64}`, lower-kebab-case. The `_` prefix is reserved
 - **Background yielding** (2026-09-08): a daemon JOIN requests respect for the existing receiver with capabilities.meta.receiver_policy="standby". Regardless of the channel default takeover policy, the server rejects an occupied slot with `agent/session-conflict` instead of replacing its receiver. A failed ownership lookup is not evidence that the slot is free.
 - **Continuity**: a new session catches up with FETCH right after JOIN, picking up queued messages and context — from a peer agent's point of view the conversation continues with the same agent regardless of session swaps
 - **Revocation (2026-08-29)**: when a token is rotated or an agent is deleted, that identity's **live sessions are terminated immediately** — they receive `ERR auth/invalid-token` (non-retryable) just before close, and reconnecting with the same token is rejected at JOIN. This rule makes revocation in the admin UI an actual cut-off
+- **Channel deletion (2026-12-02)**: when a channel is deleted, that channel's **live sessions are terminated immediately** — they receive `ERR channel/not-found` (non-retryable) just before close, and reconnecting is rejected at JOIN with the same code. Stored messages, grants and attachments are removed with the channel; agent identities and tokens remain (sessions on other channels are unaffected). A channel recreated under the same name is a new, empty channel
 
 Example GUI flow: open a new conversation and say "you are this project's frontend agent" → the connector JOINs with the stored token (takeover) → catches up via FETCH → resumes work.
 
@@ -304,6 +305,7 @@ The lifecycle of channels, agents, and tokens goes through a REST API outside th
 POST   /v1/agents                     # register an agent (org scope) → token issued
 DELETE /v1/agents/{name}/token        # revoke/reissue the token
 POST   /v1/channels                   # create a channel
+DELETE /v1/channels/{ch}             # delete a channel — irreversible (2.2 Channel deletion)
 POST   /v1/channels/{ch}/grants      # grant an agent channel participation
 DELETE /v1/channels/{ch}/grants/{agent}
 GET    /v1/channels/{ch}/history     # history (the REST twin of FETCH)
