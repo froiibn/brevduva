@@ -240,6 +240,52 @@ impl std::fmt::Display for NoUserSession {
 
 impl std::error::Error for NoUserSession {}
 
+/// 깨우기 작업 폴더(`wake_dir`)에서 러너를 띄울 수 없다 — 폴더가 없어졌거나 폴더가 아니다 (2026-12-03).
+/// 실사고: 프로젝트 폴더가 사라진 머신에서 두 바인딩이 엿새 동안 `cannot spawn wake command …`만 되풀이했다.
+/// OS의 문장은 어느 폴더인지 말하지 않고(윈도우 "The directory name is invalid"), 유닉스는 실행 파일이 없을 때와
+/// 같은 문장(ENOENT)이라 리시버가 폴더를 지목하고 고치는 명령을 함께 말한다. 스폰 오류의 원인 사슬에 문맥으로
+/// 끼운다 — 맨 바깥 문장(`cannot spawn wake command …`)은 그대로라 발신자에게 가는 문장에는 이 경로가 실리지 않는다.
+#[derive(Debug)]
+pub struct WakeDirUnusable {
+    pub dir: String,
+    pub binding: String,
+}
+
+impl std::fmt::Display for WakeDirUnusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "wake_dir {:?} is missing or not a folder — point this binding at an existing project folder with `brv wake set --dir <project> --binding {}`",
+            self.dir, self.binding
+        )
+    }
+}
+
+/// 깨우기 실패를 이 머신의 운영자에게 보이는 문장 — 오류의 원인 사슬 전부 (2026-12-03).
+/// 종전에는 맨 바깥 문장(`cannot spawn wake command …`)만 찍어, OS가 말한 진짜 이유가 `brv status`·데몬 로그
+/// 어디에도 남지 않았다. 발신자에게 가는 문장은 이것이 아니라 [`WakeFailed::peer_facing`]이다 — 사슬에는 이
+/// 머신의 경로가 들어 있다.
+fn local_cause(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+/// 스폰 실패의 원인이 작업 폴더면 사슬에 [`WakeDirUnusable`]을 끼운다.
+fn name_wake_dir(
+    error: anyhow::Error,
+    dir_is_the_cause: bool,
+    dir: &str,
+    binding_label: &str,
+) -> anyhow::Error {
+    if dir_is_the_cause {
+        error.context(WakeDirUnusable {
+            dir: dir.to_owned(),
+            binding: binding_label.to_owned(),
+        })
+    } else {
+        error
+    }
+}
+
 /// 깨운 프로세스 — 스폰 방식에 따라 다른 핸들 (wait·kill만 필요) + 이 깨우기의 출력이 `wake.log`에서
 /// 시작하는 위치. 실패했을 때 그 뒤에 쓰인 출력에서 원인 줄을 발췌해 상태·오류에 싣는다 (2026-09-23).
 pub struct WakeChild {
@@ -901,9 +947,11 @@ async fn binding_loop(
                                 attempt += 1;
                                 gate_backoff(rt.wake_retry_base, attempt)
                             };
+                            // 원인 사슬 전부를 상태·로그에 (2026-12-03, local_cause)
+                            let cause = local_cause(&e);
                             tracing::error!(
                                 binding = %binding.label(),
-                                error = %e,
+                                error = %cause,
                                 retry_in_s = wait.as_secs(),
                                 "wake pre-flight FAILED — not joining the channel (messages stay queued server-side); will re-check"
                             );
@@ -911,10 +959,10 @@ async fn binding_loop(
                                 &rt,
                                 &label,
                                 Some(ClientState::WakeUnavailable {
-                                    reason: e.to_string(),
+                                    reason: cause.clone(),
                                     retry_in_s: wait.as_secs(),
                                 }),
-                                Some(format!("failed: {e}")),
+                                Some(format!("failed: {cause}")),
                             )
                             .await;
                             if !wait_unless_held(&rt.plane, &key, wait, shutdown.as_mut()).await {
@@ -1212,14 +1260,16 @@ async fn binding_loop(
                     client.release_reservation().await;
                     rt.plane.end_wake(&wake_id);
                     set_waking(&rt, &binding.full_label(), false).await;
+                    // 원인 사슬 전부를 로그·관찰(`brv listen`)에 (2026-12-03, local_cause) — 둘 다 이 머신 안이다
+                    let cause = local_cause(&e);
                     tracing::error!(
                         binding = %binding.label(),
-                        error = %e,
+                        error = %cause,
                         "wake spawn failed — left unconfirmed; the queue will redeliver and retry"
                     );
                     rt.plane.observe(
                         serde_json::json!({"event": "wake_failed", "binding": key.as_str(),
-                        "reason": e.to_string()}),
+                        "reason": cause}),
                     );
                     // 실행 파일 자체가 없는 경우도 관문으로 — 재전달이 죽은 세션에 쌓이지 않게.
                     // 이 바인딩을 쥔 세션이 있으면 남고 무인 몫만 연기한다(16단계)
@@ -1396,7 +1446,7 @@ async fn watch_wake(run: WakeRun, child: WakeChild) -> WakeOutcome {
         }
     }
     if let Err(e) = &outcome {
-        tracing::error!(binding = %run.binding.label(), error = %e, "wake session failed after spawn — see wake.log");
+        tracing::error!(binding = %run.binding.label(), error = %local_cause(e), "wake session failed after spawn — see wake.log");
     }
     if received {
         // 세션이 끝났으면(성공이든 실패든) 응답 없이 사라진 건을 발신자에게 알린다.
@@ -2045,6 +2095,9 @@ pub async fn spawn_wake(
                 ))
                 .stderr(std::process::Stdio::from(log))
                 .spawn()
+                // 러너와 같은 사용자로 도는 경로라 폴더를 직접 본다 (2026-12-03) — 유닉스의 ENOENT는 실행 파일이
+                // 없을 때와 문장이 같아 OS 오류만으로는 가릴 수 없다
+                .map_err(|e| name_wake_dir(e.into(), !Path::new(dir).is_dir(), dir, binding_label))
                 .with_context(|| format!("cannot spawn wake command {command:?}"))?;
             WakeProcess::Direct(Box::new(child))
         }
@@ -2067,6 +2120,11 @@ pub async fn spawn_wake(
                     prompt_file.as_ref(),
                     user.as_deref(),
                 )
+                // 서비스 계정의 눈이 아니라 OS의 거부 코드로 가린다 (2026-12-03, winspawn::rejected_the_directory)
+                .map_err(|e| {
+                    let dir_is_the_cause = crate::winspawn::rejected_the_directory(&e);
+                    name_wake_dir(e, dir_is_the_cause, dir, binding_label)
+                })
                 .with_context(|| {
                     format!("cannot spawn wake command {command:?} in the user session")
                 })?;
@@ -2530,6 +2588,90 @@ mod tests {
         .await
         .expect("wake command spawns");
         wait_wake(&wake, child).await.expect("wake command runs");
+    }
+
+    /// 2026-12-03 (실사고: 프로젝트 폴더가 사라진 머신이 엿새 동안 `cannot spawn wake command …`만 되풀이):
+    /// 작업 폴더가 없어 스폰이 실패하면 오류가 그 폴더와 고치는 명령을 말하고, 운영자용 문장(`local_cause`)은
+    /// OS가 말한 원인까지 사슬 전부를 싣는다. 맨 바깥 문장은 종전 그대로라 발신자용 문장에는 폴더 경로가 없다.
+    #[tokio::test]
+    async fn a_missing_wake_dir_is_named_with_the_fix_and_the_os_cause() {
+        let wake = WakeConfig {
+            command: if cfg!(windows) {
+                "cmd".into()
+            } else {
+                "true".into()
+            },
+            args: if cfg!(windows) {
+                vec!["/C".into(), "exit 0 & rem {prompt}".into()]
+            } else {
+                vec!["{prompt}".into()]
+            },
+            timeout_s: 30,
+        };
+        let gone = std::env::temp_dir().join(format!("brv-gone-{}", ClientKey::generate()));
+        let gone = gone.to_string_lossy().into_owned();
+        let Err(err) = spawn_wake(
+            &wake,
+            &gone,
+            "personal/backend@myapp",
+            "t",
+            &WakeSpawn::Direct,
+            None,
+        )
+        .await
+        else {
+            panic!("a wake cannot start in a folder that is not there");
+        };
+        let named = err
+            .downcast_ref::<WakeDirUnusable>()
+            .expect("the folder is named as the cause");
+        assert_eq!(named.dir, gone);
+        let shown = local_cause(&err);
+        assert!(shown.starts_with("cannot spawn wake command"), "{shown}");
+        assert!(shown.contains(&format!("wake_dir {gone:?}")), "{shown}");
+        assert!(
+            shown.contains("`brv wake set --dir <project> --binding personal/backend@myapp`"),
+            "{shown}"
+        );
+        // OS가 말한 원인이 사슬 끝에 남는다 — 종전에는 맨 바깥 문장뿐이었다
+        assert!(shown.contains("os error"), "{shown}");
+        // 윈도우는 `ERROR_DIRECTORY`(267) — 서비스 경로(winspawn::rejected_the_directory)가 가리는 그 코드다
+        if cfg!(windows) {
+            assert!(shown.contains("os error 267"), "{shown}");
+        }
+        assert!(!err.to_string().contains(&gone), "{err}");
+        assert!(!WakeFailed::peer_facing(&err).contains(&gone));
+    }
+
+    /// 2026-12-03: 폴더는 멀쩡하고 실행 파일이 없을 때는 폴더를 탓하지 않는다 — 그래도 OS의 원인은 보인다.
+    #[tokio::test]
+    async fn a_missing_wake_command_does_not_blame_the_folder() {
+        let wake = WakeConfig {
+            command: format!("brv-no-such-runner-{}", ClientKey::generate()),
+            args: vec!["{prompt}".into()],
+            timeout_s: 30,
+        };
+        let Err(err) = spawn_wake(
+            &wake,
+            ".",
+            "personal/backend@myapp",
+            "t",
+            &WakeSpawn::Direct,
+            None,
+        )
+        .await
+        else {
+            panic!("a command that does not exist cannot spawn");
+        };
+        assert!(err.downcast_ref::<WakeDirUnusable>().is_none());
+        let shown = local_cause(&err);
+        assert!(!shown.contains("wake_dir"), "{shown}");
+        // 원인 문장은 OS마다 다르다(윈도우 "program not found", 유닉스 ENOENT) — 맨 바깥 문장 뒤에 이어지는지만 본다
+        let outer = err.to_string();
+        assert!(
+            shown.starts_with(&outer) && shown.len() > outer.len(),
+            "{shown}"
+        );
     }
 
     /// 2026-09-23 (2026-09-22 후속 8의 과제): 러너 출력에서 원인 줄을 고른다 — 오류로 보이는 마지막 줄, 없으면

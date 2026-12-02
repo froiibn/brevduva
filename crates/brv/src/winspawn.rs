@@ -22,8 +22,8 @@ use std::ptr::{null, null_mut};
 
 use anyhow::Context as _;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_DIRECTORY, GENERIC_READ, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
@@ -400,14 +400,42 @@ pub fn run_elevated(exe: &Path, args: &[String], log: &Path) -> anyhow::Result<i
     Ok(code as i32)
 }
 
-fn check(ok: i32, what: &str) -> anyhow::Result<()> {
+/// Win32 호출 실패 — 문장만이 아니라 호출 이름과 오류 코드를 값으로 든다 (2026-12-03). 스폰을 부른 쪽이
+/// "작업 폴더가 거부됐다"를 가려내 그 폴더를 지목하기 위해서다([`rejected_the_directory`]). 표시 문장은 종전과 같다.
+#[derive(Debug)]
+pub struct Win32Failure {
+    pub what: &'static str,
+    pub code: u32,
+}
+
+impl std::fmt::Display for Win32Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} failed: {} (win32 error {})",
+            self.what,
+            std::io::Error::from_raw_os_error(self.code as i32),
+            self.code
+        )
+    }
+}
+
+impl std::error::Error for Win32Failure {}
+
+/// 이 스폰 실패가 작업 폴더 때문인가 — `CreateProcessAsUserW`가 `ERROR_DIRECTORY`로 거부한 경우 (2026-12-03).
+/// 서비스 계정의 눈으로 폴더를 직접 확인하지 않는 이유: 사용자별 드라이브 연결(네트워크 드라이브·`subst`)은
+/// 그 사용자의 로그온 세션에만 보여서, LocalSystem이 "없다"고 본 폴더가 사용자에게는 멀쩡할 수 있다.
+pub fn rejected_the_directory(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Win32Failure>()
+        .is_some_and(|f| f.what == "CreateProcessAsUserW" && f.code == ERROR_DIRECTORY)
+}
+
+fn check(ok: i32, what: &'static str) -> anyhow::Result<()> {
     if ok == 0 {
         // SAFETY: 실패 직후 호출
         let code = unsafe { GetLastError() };
-        anyhow::bail!(
-            "{what} failed: {} (win32 error {code})",
-            std::io::Error::from_raw_os_error(code as i32)
-        );
+        return Err(Win32Failure { what, code }.into());
     }
     Ok(())
 }
@@ -519,6 +547,28 @@ fn append_arg(out: &mut String, arg: &str, force_quote: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-03: 작업 폴더 거부는 `CreateProcessAsUserW`의 `ERROR_DIRECTORY`만이다 — 문맥이 덧붙어도 가려낸다.
+    /// 표시 문장은 종전(`… failed: … (win32 error N)`) 그대로다.
+    #[test]
+    fn only_a_directory_rejection_from_the_spawn_call_blames_the_folder() {
+        let failure = |what, code| anyhow::Error::new(Win32Failure { what, code });
+        let rejected = failure("CreateProcessAsUserW", ERROR_DIRECTORY).context("outer");
+        assert!(rejected_the_directory(&rejected));
+        // 실행 파일 없음(ERROR_FILE_NOT_FOUND = 2)과 다른 호출의 같은 코드는 폴더 탓이 아니다
+        assert!(!rejected_the_directory(&failure("CreateProcessAsUserW", 2)));
+        assert!(!rejected_the_directory(&failure(
+            "CreateEnvironmentBlock",
+            ERROR_DIRECTORY
+        )));
+        assert!(!rejected_the_directory(&anyhow::anyhow!("something else")));
+        let shown = failure("CreateProcessAsUserW", ERROR_DIRECTORY).to_string();
+        assert!(
+            shown.starts_with("CreateProcessAsUserW failed: ")
+                && shown.ends_with("(win32 error 267)"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn command_line_quotes_like_std() {
