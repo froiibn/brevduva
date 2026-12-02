@@ -16,7 +16,8 @@ permissions:
 jobs:
   sign:
     name: ${{ matrix.target }}
-    runs-on: macos-14
+    # release.yml의 맥 칸과 같은 러너여야 시험이 릴리스를 대표한다 (.github/tests가 대조, 2026-12-03)
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:

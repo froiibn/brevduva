@@ -77,4 +77,24 @@ class ReleaseTests(unittest.TestCase):
                 promotions=[args for args in commands if args[:3]==("gh","release","edit")]
                 self.assertEqual(len(promotions),0 if corrupt else 1)
 
+    def test_ci_boots_every_runner_the_release_uses(self):
+        # 2026-12-03: release.yml은 태그에서만 돈다 — 고정한 러너 이미지가 은퇴하면 되돌릴 수 없는 태그를 찍은
+        # 뒤에야 드러난다(v0.7.6: macos-14). ci.yml의 release-runners가 같은 이름을 푸시마다 띄우고, 릴리스
+        # 진입점이 그 CI의 성공을 요구한다. 두 목록이 갈리면 그 장치가 조용히 빈다.
+        import re
+        flows = Path(__file__).parents[1] / "workflows"
+        release = (flows / "release.yml").read_text(encoding="utf-8")
+        used = set(re.findall(r"^\s*- os: (\S+)\s*$", release, re.M))
+        used |= set(re.findall(r"^\s*runs-on: ([a-z][\w.-]*)\s*$", release, re.M))
+        block = (flows / "ci.yml").read_text(encoding="utf-8").split("release-runners:")[1]
+        booted = set(re.search(r"os: \[([^\]]+)\]", block).group(1).replace(" ", "").split(","))
+        self.assertGreaterEqual(len(used), 4)
+        self.assertEqual(used, booted)
+        # 공개 없는 맥 서명 시험은 릴리스의 맥 칸과 같은 러너에서 돌아야 릴리스를 대표한다
+        trial = (flows / "macos-sign-check.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            set(re.findall(r"^\s*runs-on: (\S+)\s*$", trial, re.M)),
+            {name for name in used if name.startswith("macos")},
+        )
+
 if __name__ == "__main__": unittest.main()

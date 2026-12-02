@@ -28,3 +28,17 @@ jobs:
         run: cargo test -p brv --lib
         env:
           BREVDUVA_BINDING: qa-unattended@isolated
+
+  # 릴리스 전용 러너가 살아 있는가 (2026-12-03). release.yml은 버전 태그에서만 돌아서, 거기 고정해 둔 러너
+  # 이미지가 은퇴하면 되돌릴 수 없는 태그를 찍은 뒤에야 드러난다 — v0.7.6이 그랬다(macos-14, 2026-11-02 은퇴).
+  # 릴리스 진입점은 이 CI의 성공을 요구하므로, 같은 이름의 러너를 여기서 한 번 띄워 태그 전에 막는다.
+  # 목록이 release.yml의 러너와 같은지는 .github/tests가 대조한다.
+  release-runners:
+    name: release runner (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo "this runner image is still offered"

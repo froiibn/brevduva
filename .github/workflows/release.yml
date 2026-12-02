@@ -48,9 +48,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          # macos-15 (2026-12-03): macos-14는 2026-11-02에 은퇴했다 — v0.7.6 태그의 맥 칸 둘이 시작도 못 하고
+          # 취소됐다. 이 목록의 러너 이름은 ci.yml의 release-runners가 푸시마다 띄워 본다(.github/tests가 대조).
+          - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
