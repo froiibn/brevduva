@@ -23,7 +23,9 @@ pub mod runner_exec;
 
 pub use auth::{Endpoint, Token};
 pub use http::{LocalHttp, SessionHandler};
-pub use plane::{BindingConnection, Plane, Routed};
+pub use plane::{
+    BindingConnection, Plane, Routed, awaiting_receipt_note, uncertain_deliveries_note,
+};
 pub use registry::{
     AttachSpec, Became, BindingKey, DeliveryTarget, Held, Hold, HoldOwner, Origin, PushError,
     PushEvent, Registry, Session, SessionCapabilities, SessionId, Sink, TargetKind, WakeId,

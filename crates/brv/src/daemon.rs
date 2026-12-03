@@ -1078,6 +1078,7 @@ async fn binding_loop(
         // 멈추면 그 사이 온 메시지는 연기조차 못 해 약 2.5분 뒤 격리된다. 바인딩당 깨우기는 여전히 하나다 —
         // 진행 중이면 새로 깨울 몫은 연기(DEFER)한다.
         let mut ledger = WakeLedger::default();
+        let mut journaled = Journaled::default();
         let mut active: Option<tokio::task::JoinHandle<WakeOutcome>> = None;
         // 받을 곳이 사라진 시각 — 유예가 지나면 자리를 내려놓는다(16단계)
         let mut unheld_since: Option<Instant> = None;
@@ -1170,7 +1171,11 @@ async fn binding_loop(
                 }
             }
             let envelopes: Vec<Envelope> = batch.iter().map(|(env, _)| env.clone()).collect();
-            journal_append(&rt.journal, &rt.journal_lock, &binding, &envelopes).await;
+            // 처음 온 메시지만 적는다 — 되돌렸다가 다시 온 재전달은 이미 적혀 있다 (2026-12-04, Journaled)
+            let unseen = journaled.unseen(&envelopes);
+            if !unseen.is_empty() {
+                journal_append(&rt.journal, &rt.journal_lock, &binding, &unseen).await;
+            }
 
             // 라우팅 (2026-09-09, P5·P6·U1): 붙은 세션이 받을 수 있으면 그리로 밀어 넣고,
             // 없으면 무인 깨우기로, 붙어 있는데 지금 못 받으면 서버 큐에 되돌린다(폴백 없음).
@@ -1675,6 +1680,44 @@ async fn set_waking(rt: &BindingRuntime, label: &str, waking: bool) {
     {
         entry.waking = waking;
         write_state(&rt.state_file, &map).await;
+    }
+}
+
+/// 수신 기록(`daemon-journal.jsonl`)에 이미 적은 메시지 — 재전달을 다시 적지 않기 위한 최근 id 창 (2026-12-04).
+///
+/// 종전에는 받은 배치를 올 때마다 통째로 적었다. 붙은 세션이 앞 전달을 수락하지 않는 동안 뒤 메시지는 몇 초마다
+/// 서버로 되돌아갔다 다시 오는데, 그 재전달도 매번 봉투 전체가 적혔다 — 실측: 메시지 190건이 14,059줄(한 건이
+/// 1,067번, 파일 17.9MB). "깨우기 전에 저널"의 보증은 처음 한 번으로 충족된다. 창은 접속마다 새로 시작하고
+/// 상한이 있어, 재접속 뒤나 오래된 메시지는 한 번 더 적힐 수 있다(무해 — 기록은 사람이 읽는 것이다).
+#[derive(Default)]
+struct Journaled {
+    order: VecDeque<String>,
+    ids: HashSet<String>,
+}
+
+impl Journaled {
+    const WINDOW: usize = 2048;
+
+    /// 배치에서 아직 적지 않은 봉투만 고르고 적은 것으로 표시한다. id 없는 봉투는 가릴 수 없으니 언제나 적는다.
+    fn unseen(&mut self, batch: &[Envelope]) -> Vec<Envelope> {
+        let mut fresh = Vec::new();
+        for env in batch {
+            let Some(id) = env.id.as_ref().map(|id| id.as_str().to_owned()) else {
+                fresh.push(env.clone());
+                continue;
+            };
+            if !self.ids.insert(id.clone()) {
+                continue;
+            }
+            self.order.push_back(id);
+            if self.order.len() > Self::WINDOW
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.ids.remove(&oldest);
+            }
+            fresh.push(env.clone());
+        }
+        fresh
     }
 }
 
@@ -2622,6 +2665,36 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    /// 2026-12-04 (실측: 메시지 190건이 수신 기록 14,059줄 — 한 건이 1,067번): 되돌렸다가 다시 온 재전달은
+    /// 수신 기록에 다시 적지 않는다. 처음 온 것은 언제나 적는다.
+    #[test]
+    fn redeliveries_are_not_journaled_again() {
+        let message = |id: &str| -> Envelope {
+            serde_json::from_value(serde_json::json!({
+                "v": 1, "id": id, "client_key": id, "from": "peer", "to": "agent:backend",
+                "kind": "message", "hops": 0, "content_type": "text/plain", "payload": "x", "meta": {}
+            }))
+            .expect("envelope")
+        };
+        let (a, b) = (
+            message("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            message("01BX5ZZKBKACTAV9WEVGEMMVRZ"),
+        );
+        let mut journaled = Journaled::default();
+        assert_eq!(journaled.unseen(std::slice::from_ref(&a)).len(), 1);
+        // 같은 메시지가 다시 왔다(연기 뒤 재전달) — 새로 온 것만 남는다
+        let again = journaled.unseen(&[a.clone(), b.clone()]);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, b.id);
+        assert!(journaled.unseen(&[a, b]).is_empty());
+        // 창은 상한이 있다 — 끝없이 자라지 않는다
+        for _ in 0..(Journaled::WINDOW + 10) {
+            journaled.unseen(&[message(&ClientKey::generate().to_string())]);
+        }
+        assert_eq!(journaled.ids.len(), Journaled::WINDOW);
+        assert_eq!(journaled.order.len(), Journaled::WINDOW);
     }
 
     /// 2026-09-03: 관문 재점검 간격은 1분→15분 상한 — 깨울 수 없는 동안 자리를 안 잡되,

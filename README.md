@@ -163,6 +163,7 @@ wake_args = ["-p", "{prompt}", "--allowedTools", "mcp__brevduva__*"]  # 이 바�
 - `brv status`의 `profile:`에 뜻밖의 경로가 보인다: 등록된 OS 서비스의 프로필을 따른 것이다 — 다른 프로필을 보려면 `BREVDUVA_CONFIG`를 주거나 `--config`를 붙인다
 - CLI로 요청에 회신할 때는 `brv send --to <agent> --reply-to <메시지 id> --payload "…"` — correlation이 실려야 상대의 `wait_for_reply`가 풀린다
 - 보낸 요청에 답이 없다: 송신 도구의 결과에 받는 쪽의 지금 상태(`recipient`)가 실린다 — `idle`·`offline`이면 `note`가 "지금 듣고 있지 않다"고 알려 주고, 메시지는 보존 시간(`ttl_ms`, 기본 24시간)까지 큐에서 기다린다. 끝내 전달되지 못하면 서버(`_system`)가 그 요청에 대한 실패 보고(`undelivered-expired`, 전달이 거듭 실패했으면 `undelivered-quarantined`)를 보낸다 — 급한 요청은 `request`의 `ttl_ms`를 짧게 준다. 서버가 이 기능 이전 버전이면 `recipient`도 통지도 없다
+- `brv status`의 세션 줄에 `has not confirmed <메시지> … for 12m`: 그 세션이 넘겨받은 전달을 아직 수락(`receipt`)하지 않았다 — 긴 작업 중이면 정상이다. 세션에는 한 번에 하나만 넘기므로 그동안 온 메시지는 서버 큐에서 기다리고(되돌리는 간격이 5초에서 60초까지 길어진다), 수락하면 이어서 온다. 서버의 연장 상한(기본 1시간)까지 수락이 없으면 그 전달은 결과 불명으로 내려져 바인딩 줄에 `delivery outcome(s) uncertain`으로 남고, 세션은 다음 메시지를 받기 시작한다 — 결과 불명 전달은 자동으로 다시 넘기지 않는다. 그 세션이 뒤늦게 수락하거나, 바인딩을 쥔 세션에서 `receiver_resolve`로 정한다
 
 ## 상태
 

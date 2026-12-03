@@ -1841,7 +1841,7 @@ async fn report_local_plane(binding_sel: Option<&str>) {
         println!("local sessions:");
         for session in &sessions {
             println!(
-                "  {:10} {:8} {:9} {}",
+                "  {:10} {:8} {:9} {}{}",
                 session["host"].as_str().unwrap_or("unknown"),
                 session["origin"].as_str().unwrap_or("?"),
                 if session["receiving"] == serde_json::json!(true) {
@@ -1856,7 +1856,8 @@ async fn report_local_plane(binding_sel: Option<&str>) {
                         .filter_map(|v| v.as_str())
                         .collect::<Vec<_>>()
                         .join(", "))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                brv::local_plane::awaiting_receipt_note(session)
             );
         }
     }
@@ -1870,7 +1871,7 @@ async fn report_local_plane(binding_sel: Option<&str>) {
             .cloned()
             .unwrap_or_default();
         println!(
-            "  binding {label}: {}{}{}",
+            "  binding {label}: {}{}{}{}",
             if binding["connected"] == serde_json::json!(true) {
                 "connected"
             } else {
@@ -1892,7 +1893,8 @@ async fn report_local_plane(binding_sel: Option<&str>) {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
-            }
+            },
+            brv::local_plane::uncertain_deliveries_note(binding)
         );
         if let Some(entries) = report["presence"][label].as_array() {
             let listening: Vec<String> = entries
