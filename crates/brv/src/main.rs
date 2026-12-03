@@ -1739,16 +1739,9 @@ async fn status(binding_sel: Option<&str>) -> anyhow::Result<()> {
                 daemon.age_secs()
             );
             for (label, st) in &daemon.bindings {
-                println!(
-                    "  {:34} {} — for {}s{}",
-                    label,
-                    st.describe(),
-                    st.age_secs(),
-                    st.wake_check
-                        .as_ref()
-                        .map(|w| format!("; wake pre-flight {w}"))
-                        .unwrap_or_default()
-                );
+                for line in st.status_lines(label) {
+                    println!("{line}");
+                }
             }
         }
         None => println!("daemon: no state file (not running here, or older than 0.6.6)"),

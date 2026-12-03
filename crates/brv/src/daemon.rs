@@ -255,7 +255,7 @@ impl std::fmt::Display for WakeDirUnusable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "wake_dir {:?} is missing or not a folder — point this binding at an existing project folder with `brv wake set --dir <project> --binding {}`",
+            "wake_dir \"{}\" is missing or not a folder — point this binding at an existing project folder with `brv wake set --dir <project> --binding {}`",
             self.dir, self.binding
         )
     }
@@ -266,7 +266,14 @@ impl std::fmt::Display for WakeDirUnusable {
 /// 어디에도 남지 않았다. 발신자에게 가는 문장은 이것이 아니라 [`WakeFailed::peer_facing`]이다 — 사슬에는 이
 /// 머신의 경로가 들어 있다.
 fn local_cause(error: &anyhow::Error) -> String {
-    format!("{error:#}")
+    cause_steps(error).join(": ")
+}
+
+/// 같은 원인 사슬을 단계별로 — 맨 바깥(무엇을 못 했나)부터 OS·러너가 말한 원인까지 (2026-12-03 후속).
+/// `brv status`가 한 단계에 한 줄씩 보인다([`BindingStatus::status_lines`]): 한 줄로 이으면 수백 자가 되어
+/// 어느 폴더가 문제고 무슨 명령으로 고치는지가 줄 한가운데에 묻혔다. 로그·관찰 사건은 한 줄이라 [`local_cause`]를 쓴다.
+fn cause_steps(error: &anyhow::Error) -> Vec<String> {
+    error.chain().map(ToString::to_string).collect()
 }
 
 /// 스폰 실패의 원인이 작업 폴더면 사슬에 [`WakeDirUnusable`]을 끼운다.
@@ -407,8 +414,14 @@ impl Default for DaemonOptions {
 pub struct BindingStatus {
     pub state: ClientState,
     pub since_unix: u64,
-    /// 기동 시 깨우기 사전 점검 결과 — "ok (4.2s)" / "failed: …" / None(미실시).
+    /// 깨우기 사전 점검 결과 — "ok (4.2s)" / "failed" / None(미실시). 실패한 이유는 `wake_failure`에 있다
+    /// (0.7.7까지는 "failed: …"로 이 문장에 이어 붙였다 — 그런 상태 파일은 [`Self::status_lines`]가 그대로 보인다).
     pub wake_check: Option<String>,
+    /// 마지막 사전 점검이 실패한 이유 — 원인 사슬을 단계별로([`cause_steps`]). 통과하면 비운다 (2026-12-03 후속).
+    /// 상태(`WakeUnavailable`)가 아니라 여기 두는 이유: 사전 점검이 실패한 채로 로컬 세션이 바인딩을 쥐면 상태는
+    /// `connected`가 되지만 "무인 깨우기는 안 된다"는 사실과 그 이유는 계속 보여야 한다.
+    #[serde(default)]
+    pub wake_failure: Vec<String>,
     /// 이 바인딩의 깨어난 세션이 도는 중인가 (2026-09-04, 온보딩 재설계 1). 두 곳이 읽는다:
     /// ① 정적으로 등록된 `brv mcp`가 --binding·env 없이 떴을 때 "누가 깨웠는지"를 이어받는
     ///    통로 — Codex처럼 MCP 자식에 환경변수를 넘기지 않는 러너용 ② (예정) 리시버 관리 도구의
@@ -440,8 +453,9 @@ impl BindingStatus {
                     "SUSPENDED — {reason} (retrying in {retry_in_s}s; re-enroll to fix a token)"
                 )
             }
-            ClientState::WakeUnavailable { reason, retry_in_s } => format!(
-                "WAKE UNAVAILABLE — not joining the channel (messages queue server-side): {reason} (re-checking in {retry_in_s}s)"
+            // 이유는 이 줄에 잇지 않는다 — `wake_failure`를 status_lines가 아래 줄에 단계별로 보인다
+            ClientState::WakeUnavailable { retry_in_s } => format!(
+                "WAKE UNAVAILABLE — not joining the channel (messages queue server-side); re-checking in {retry_in_s}s"
             ),
             ClientState::Dormant { reason } => format!(
                 "not joined — nothing on this machine receives it now (messages queue server-side): {reason}"
@@ -453,6 +467,35 @@ impl BindingStatus {
             ClientState::Stopped { reason } => format!("STOPPED — {reason}"),
         }
     }
+
+    /// `brv status`의 이 바인딩 몫 (2026-12-03 후속) — 첫 줄은 상태, 사전 점검이 실패했으면 그 원인을 한 단계에
+    /// 한 줄씩 들여 쓴다. 종전에는 원인 사슬을 상태 문장에 잇고 사전 점검 결과로 같은 문장을 한 번 더 붙여, 실패한
+    /// 바인딩 하나가 900자 한 줄이었다. 정상인 바인딩은 종전대로 한 줄이다.
+    pub fn status_lines(&self, label: &str) -> Vec<String> {
+        // `WAKE UNAVAILABLE` 자체가 "사전 점검 실패"를 말하므로 결과를 또 붙이지 않는다. 원인 단계가 없는 상태
+        // 파일(0.7.7 이전 리시버가 쓴 것 — 이유가 `wake_check`에만 있다)은 그 문장을 그대로 붙인다
+        let said_by_the_state = matches!(self.state, ClientState::WakeUnavailable { .. })
+            && !self.wake_failure.is_empty();
+        let check = match &self.wake_check {
+            Some(result) if !said_by_the_state => format!("; wake pre-flight {result}"),
+            _ => String::new(),
+        };
+        let mut lines = vec![format!(
+            "  {label:34} {} — for {}s{check}",
+            self.describe(),
+            self.age_secs()
+        )];
+        lines.extend(self.wake_failure.iter().map(|step| format!("      {step}")));
+        lines
+    }
+}
+
+/// 깨우기 사전 점검 한 번의 결과 — [`set_status`]가 상태 파일의 `wake_check`·`wake_failure`로 옮긴다.
+enum WakeCheck {
+    /// 통과 — 걸린 초.
+    Passed(f32),
+    /// 실패 — 원인 단계([`cause_steps`]).
+    Failed(Vec<String>),
 }
 
 /// 상태 파일 전체 — 데몬이 상태 변화마다 통째로 다시 쓴다 (2026-09-02).
@@ -670,6 +713,7 @@ pub async fn run_with_options(
                     },
                     since_unix: now_unix(),
                     wake_check: None,
+                    wake_failure: Vec::new(),
                     waking: false,
                 },
             );
@@ -933,7 +977,7 @@ async fn binding_loop(
                                 &rt,
                                 &label,
                                 Some(ClientState::Connecting),
-                                Some(format!("ok ({secs:.1}s)")),
+                                Some(WakeCheck::Passed(secs)),
                             )
                             .await;
                             wake_ready = true;
@@ -947,11 +991,11 @@ async fn binding_loop(
                                 attempt += 1;
                                 gate_backoff(rt.wake_retry_base, attempt)
                             };
-                            // 원인 사슬 전부를 상태·로그에 (2026-12-03, local_cause)
-                            let cause = local_cause(&e);
+                            // 원인 사슬 전부를 로그에는 한 줄로(local_cause), 상태 파일에는 단계별로(cause_steps) —
+                            // `brv status`가 한 단계에 한 줄씩 보인다 (2026-12-03)
                             tracing::error!(
                                 binding = %binding.label(),
-                                error = %cause,
+                                error = %local_cause(&e),
                                 retry_in_s = wait.as_secs(),
                                 "wake pre-flight FAILED — not joining the channel (messages stay queued server-side); will re-check"
                             );
@@ -959,10 +1003,9 @@ async fn binding_loop(
                                 &rt,
                                 &label,
                                 Some(ClientState::WakeUnavailable {
-                                    reason: cause.clone(),
                                     retry_in_s: wait.as_secs(),
                                 }),
-                                Some(format!("failed: {cause}")),
+                                Some(WakeCheck::Failed(cause_steps(&e))),
                             )
                             .await;
                             if !wait_unless_held(&rt.plane, &key, wait, shutdown.as_mut()).await {
@@ -1013,6 +1056,7 @@ async fn binding_loop(
                             state: s.clone(),
                             since_unix: now_unix(),
                             wake_check: None,
+                            wake_failure: Vec::new(),
                             waking: false,
                         });
                         if entry.state != s {
@@ -1585,12 +1629,13 @@ fn gate_backoff(base: Duration, attempt: u32) -> Duration {
     base * STEPS[(attempt.saturating_sub(1) as usize).min(STEPS.len() - 1)]
 }
 
-/// 상태 파일의 바인딩 항목 갱신 — state는 바뀔 때만 since를 옮기고, wake_check는 주면 덮는다.
+/// 상태 파일의 바인딩 항목 갱신 — state는 바뀔 때만 since를 옮기고, 사전 점검 결과는 주면 덮는다
+/// (통과는 지난 실패의 원인 단계를 비운다).
 async fn set_status(
     rt: &BindingRuntime,
     label: &str,
     state: Option<ClientState>,
-    wake_check: Option<String>,
+    wake_check: Option<WakeCheck>,
 ) {
     let mut map = rt.shared.lock().await;
     let entry = map
@@ -1599,6 +1644,7 @@ async fn set_status(
             state: ClientState::Connecting,
             since_unix: now_unix(),
             wake_check: None,
+            wake_failure: Vec::new(),
             waking: false,
         });
     if let Some(s) = state
@@ -1607,8 +1653,16 @@ async fn set_status(
         entry.state = s;
         entry.since_unix = now_unix();
     }
-    if wake_check.is_some() {
-        entry.wake_check = wake_check;
+    match wake_check {
+        Some(WakeCheck::Passed(secs)) => {
+            entry.wake_check = Some(format!("ok ({secs:.1}s)"));
+            entry.wake_failure.clear();
+        }
+        Some(WakeCheck::Failed(steps)) => {
+            entry.wake_check = Some("failed".to_owned());
+            entry.wake_failure = steps;
+        }
+        None => {}
     }
     write_state(&rt.state_file, &map).await;
 }
@@ -2004,7 +2058,7 @@ fn inject_local_mcp(
         }
     });
     std::fs::write(&path, serde_json::to_vec_pretty(&doc)?)
-        .with_context(|| format!("cannot write {path:?}"))?;
+        .with_context(|| format!("cannot write \"{}\"", path.display()))?;
     args.push("--mcp-config".to_owned());
     args.push(path.to_string_lossy().into_owned());
     Ok(args)
@@ -2050,7 +2104,7 @@ pub async fn spawn_wake(
         .to_path_buf();
     // 신규 머신에는 설정 디렉터리가 아직 없다 (CI에서 실측) — 로그 열기 전에 보장
     std::fs::create_dir_all(&log_dir)
-        .with_context(|| format!("cannot create log dir {log_dir:?}"))?;
+        .with_context(|| format!("cannot create log dir \"{}\"", log_dir.display()))?;
     let args = inject_local_mcp(&wake.command, args, binding_label, &config_path, &log_dir)?;
     let (command, args) = script_wrap(cfg!(windows), &wake.command, &args);
     let prompt_file = if via_stdin {
@@ -2065,7 +2119,7 @@ pub async fn spawn_wake(
         .create(true)
         .append(true)
         .open(&log_path)
-        .with_context(|| format!("cannot open wake log {log_path:?}"))?;
+        .with_context(|| format!("cannot open wake log \"{}\"", log_path.display()))?;
     // 이 깨우기의 출력이 시작될 위치 — 실패 시 발췌 범위 (WakeLogMark)
     let mark = WakeLogMark {
         from: log.metadata().map(|m| m.len()).unwrap_or(0),
@@ -2098,7 +2152,7 @@ pub async fn spawn_wake(
                 // 러너와 같은 사용자로 도는 경로라 폴더를 직접 본다 (2026-12-03) — 유닉스의 ENOENT는 실행 파일이
                 // 없을 때와 문장이 같아 OS 오류만으로는 가릴 수 없다
                 .map_err(|e| name_wake_dir(e.into(), !Path::new(dir).is_dir(), dir, binding_label))
-                .with_context(|| format!("cannot spawn wake command {command:?}"))?;
+                .with_context(|| format!("cannot spawn wake command \"{command}\""))?;
             WakeProcess::Direct(Box::new(child))
         }
         // 윈도우 시스템 서비스 (2026-09-03): 로그온한 사용자 세션에 그 사용자 명의로 —
@@ -2126,7 +2180,7 @@ pub async fn spawn_wake(
                     name_wake_dir(e, dir_is_the_cause, dir, binding_label)
                 })
                 .with_context(|| {
-                    format!("cannot spawn wake command {command:?} in the user session")
+                    format!("cannot spawn wake command \"{command}\" in the user session")
                 })?;
                 WakeProcess::UserSession(child)
             }
@@ -2174,8 +2228,9 @@ fn prompt_stdin_file(
         "{prefix}{}.txt",
         brevduva_protocol::ClientKey::generate()
     ));
-    std::fs::write(&path, prompt).with_context(|| format!("cannot write {path:?}"))?;
-    std::fs::File::open(&path).with_context(|| format!("cannot open {path:?}"))
+    std::fs::write(&path, prompt)
+        .with_context(|| format!("cannot write \"{}\"", path.display()))?;
+    std::fs::File::open(&path).with_context(|| format!("cannot open \"{}\"", path.display()))
 }
 
 /// 윈도우에서 `cmd.exe`로 감싸야 하는 스크립트 러너(`.cmd`·`.bat`)인가.
@@ -2486,6 +2541,89 @@ mod tests {
         assert!(!legacy.waking);
     }
 
+    /// 2026-12-03 후속 (사용자 지적 "실패 줄부터" — 실패한 바인딩 하나가 `brv status`에서 900자 한 줄이었다):
+    /// 첫 줄은 상태뿐이고 원인은 한 단계에 한 줄씩 들여 쓴다. 같은 문장이 두 번 나오지 않는다.
+    #[test]
+    fn a_failed_wake_check_is_shown_one_cause_per_line() {
+        let steps = vec![
+            r#"cannot spawn wake command "C:\bin\claude.exe" in the user session"#.to_owned(),
+            r#"wake_dir "C:\gone" is missing or not a folder — point this binding at an existing project folder with `brv wake set --dir <project> --binding personal/backend@myapp`"#.to_owned(),
+            "CreateProcessAsUserW failed: The directory name is invalid. (os error 267)".to_owned(),
+        ];
+        let unavailable = BindingStatus {
+            state: ClientState::WakeUnavailable { retry_in_s: 60 },
+            since_unix: now_unix(),
+            wake_check: Some("failed".to_owned()),
+            wake_failure: steps.clone(),
+            waking: false,
+        };
+        let lines = unavailable.status_lines("personal/backend@myapp");
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert!(
+            lines[0].starts_with("  personal/backend@myapp")
+                && lines[0].contains("WAKE UNAVAILABLE")
+                && lines[0].contains("re-checking in 60s"),
+            "{}",
+            lines[0]
+        );
+        // 상태가 이미 "사전 점검 실패"를 말한다 — 결과를 또 붙이지 않고, 원인도 첫 줄에 잇지 않는다
+        assert!(!lines[0].contains("pre-flight"), "{}", lines[0]);
+        assert!(!lines[0].contains("cannot spawn"), "{}", lines[0]);
+        for (line, step) in lines[1..].iter().zip(&steps) {
+            assert_eq!(line, &format!("      {step}"));
+        }
+        let whole = lines.join("\n");
+        assert_eq!(whole.matches("cannot spawn wake command").count(), 1);
+        assert_eq!(whole.matches("267").count(), 1);
+
+        // 사전 점검이 실패한 채로 로컬 세션이 바인딩을 쥐면 상태는 connected지만 이유는 계속 보인다
+        let held = BindingStatus {
+            state: ClientState::Connected,
+            ..unavailable.clone()
+        };
+        let lines = held.status_lines("personal/backend@myapp");
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert!(
+            lines[0].contains("connected") && lines[0].ends_with("; wake pre-flight failed"),
+            "{}",
+            lines[0]
+        );
+
+        // 통과한 바인딩은 종전대로 한 줄
+        let fine = BindingStatus {
+            state: ClientState::Connected,
+            since_unix: now_unix(),
+            wake_check: Some("ok (4.2s)".to_owned()),
+            wake_failure: Vec::new(),
+            waking: false,
+        };
+        let lines = fine.status_lines("personal/backend@myapp");
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].ends_with("; wake pre-flight ok (4.2s)"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// 2026-12-03 후속: 0.7.7까지의 리시버가 쓴 상태 파일(이유가 상태의 `reason`과 `wake_check` 문장에만 있다)도
+    /// 읽히고, 이유를 잃지 않는다 — 갱신 직후 서비스가 아직 옛 버전인 순간의 `brv status`.
+    #[test]
+    fn state_files_from_before_the_cause_steps_keep_their_reason() {
+        let legacy: BindingStatus = serde_json::from_str(
+            r#"{"state":{"state":"wake_unavailable","reason":"cannot spawn wake command","retry_in_s":900},"since_unix":0,"wake_check":"failed: cannot spawn wake command","waking":false}"#,
+        )
+        .expect("the old shape still reads");
+        assert!(legacy.wake_failure.is_empty());
+        let lines = legacy.status_lines("personal/backend@myapp");
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].ends_with("; wake pre-flight failed: cannot spawn wake command"),
+            "{}",
+            lines[0]
+        );
+    }
+
     /// 2026-09-03: 관문 재점검 간격은 1분→15분 상한 — 깨울 수 없는 동안 자리를 안 잡되,
     /// 로그인만 다시 하면 15분 안에는 반드시 돌아온다
     #[test]
@@ -2628,7 +2766,18 @@ mod tests {
         assert_eq!(named.dir, gone);
         let shown = local_cause(&err);
         assert!(shown.starts_with("cannot spawn wake command"), "{shown}");
-        assert!(shown.contains(&format!("wake_dir {gone:?}")), "{shown}");
+        // 경로는 있는 그대로 — 디버그 형식으로 찍으면 윈도우 경로의 역슬래시가 두 겹이 된다 (2026-12-03 후속)
+        assert!(shown.contains(&format!("wake_dir \"{gone}\"")), "{shown}");
+        // 단계별 사슬: 무엇을 못 했나 → 어느 폴더이고 어떻게 고치나 → OS가 말한 원인. 이으면 한 줄 문장과 같다
+        let steps = cause_steps(&err);
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert!(
+            steps[0].starts_with("cannot spawn wake command"),
+            "{steps:?}"
+        );
+        assert!(steps[1].starts_with("wake_dir "), "{steps:?}");
+        assert!(steps[2].contains("os error"), "{steps:?}");
+        assert_eq!(steps.join(": "), shown);
         assert!(
             shown.contains("`brv wake set --dir <project> --binding personal/backend@myapp`"),
             "{shown}"

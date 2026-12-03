@@ -401,7 +401,8 @@ pub fn run_elevated(exe: &Path, args: &[String], log: &Path) -> anyhow::Result<i
 }
 
 /// Win32 호출 실패 — 문장만이 아니라 호출 이름과 오류 코드를 값으로 든다 (2026-12-03). 스폰을 부른 쪽이
-/// "작업 폴더가 거부됐다"를 가려내 그 폴더를 지목하기 위해서다([`rejected_the_directory`]). 표시 문장은 종전과 같다.
+/// "작업 폴더가 거부됐다"를 가려내 그 폴더를 지목하기 위해서다([`rejected_the_directory`]). 표시 문장의 오류 번호는
+/// OS 문장이 이미 든 `(os error N)` 하나다 — 종전에는 `(win32 error N)`을 또 붙여 같은 번호가 두 번 나왔다.
 #[derive(Debug)]
 pub struct Win32Failure {
     pub what: &'static str,
@@ -412,10 +413,9 @@ impl std::fmt::Display for Win32Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} failed: {} (win32 error {})",
+            "{} failed: {}",
             self.what,
-            std::io::Error::from_raw_os_error(self.code as i32),
-            self.code
+            std::io::Error::from_raw_os_error(self.code as i32)
         )
     }
 }
@@ -549,7 +549,7 @@ mod tests {
     use super::*;
 
     /// 2026-12-03: 작업 폴더 거부는 `CreateProcessAsUserW`의 `ERROR_DIRECTORY`만이다 — 문맥이 덧붙어도 가려낸다.
-    /// 표시 문장은 종전(`… failed: … (win32 error N)`) 그대로다.
+    /// 표시 문장은 오류 번호를 한 번만 든다(`… failed: … (os error N)`).
     #[test]
     fn only_a_directory_rejection_from_the_spawn_call_blames_the_folder() {
         let failure = |what, code| anyhow::Error::new(Win32Failure { what, code });
@@ -564,10 +564,10 @@ mod tests {
         assert!(!rejected_the_directory(&anyhow::anyhow!("something else")));
         let shown = failure("CreateProcessAsUserW", ERROR_DIRECTORY).to_string();
         assert!(
-            shown.starts_with("CreateProcessAsUserW failed: ")
-                && shown.ends_with("(win32 error 267)"),
+            shown.starts_with("CreateProcessAsUserW failed: ") && shown.ends_with("(os error 267)"),
             "{shown}"
         );
+        assert_eq!(shown.matches("267").count(), 1, "{shown}");
     }
 
     #[test]
