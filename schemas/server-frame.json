@@ -302,6 +302,17 @@
             "array",
             "null"
           ]
+        },
+        "recipient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PresenceEntry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "지명 전달(`to: agent:{name}`) PUB 성공 시 받는 쪽의 지금 수신 상태 (7장, 2026-12-04) — 발행은 상태와\n무관하게 성공하므로, 발신 어댑터가 \"보냈다\"와 \"받는 쪽이 지금 듣고 있다\"를 구분해 말할 근거다(13.4).\n방송·토픽 발행과 이 필드를 모르는 서버의 OK에는 없다."
         }
       },
       "type": "object"

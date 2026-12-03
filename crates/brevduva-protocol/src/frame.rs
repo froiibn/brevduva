@@ -160,6 +160,11 @@ pub struct OkBody {
     /// JOIN 성공 시 전달 연장·연기 조건 (7.2) — 이 필드가 있는 서버만 `WORKING`·`DEFER`를 받는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryTerms>,
+    /// 지명 전달(`to: agent:{name}`) PUB 성공 시 받는 쪽의 지금 수신 상태 (7장, 2026-12-04) — 발행은 상태와
+    /// 무관하게 성공하므로, 발신 어댑터가 "보냈다"와 "받는 쪽이 지금 듣고 있다"를 구분해 말할 근거다(13.4).
+    /// 방송·토픽 발행과 이 필드를 모르는 서버의 OK에는 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<PresenceEntry>,
     /// 전방 호환 — 알 수 없는 결과 필드는 보존.
     #[serde(flatten)]
     pub extra: Map<String, Value>,

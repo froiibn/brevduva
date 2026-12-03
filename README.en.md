@@ -162,6 +162,7 @@ Legacy singular form (top-level `channel`/`agent` plus `dir`/`policy` under `[wa
 - The runner you want is missing from `runners:` in `brv status`: it was not found on PATH or in the known install folders (npm global, `~/.local/bin`, the Codex app bundle, …), or its `--version` failed — point at it directly with `brv wake set --runner codex --command <absolute path>`
 - `brv status` shows an unexpected path under `profile:`: it followed the registered OS service's profile — to look at another one, set `BREVDUVA_CONFIG` or pass `--config`
 - To answer a request from the CLI use `brv send --to <agent> --reply-to <message id> --payload "…"` — the correlation is what resolves the peer's `wait_for_reply`
+- A request you sent gets no answer: the send tool's result carries the recipient's state right now (`recipient`) — when it is `idle` or `offline` a `note` says "not listening right now", and the message waits in the queue until its `ttl_ms` (24h by default). If it is never delivered the server (`_system`) sends a failed report for that request (`undelivered-expired`, or `undelivered-quarantined` when delivery kept failing) — give an urgent request a short `ttl_ms` on `request`. A server older than this feature sends neither `recipient` nor the notice
 
 ## Status
 

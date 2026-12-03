@@ -7,7 +7,7 @@
 > This document is the single source of truth for the Brevduva protocol. Server internals (storage/delivery mapping, HA) live in a private server document — this document contains only the public spec, and a client needs to know nothing beyond what is defined here.
 
 - Status: draft — second design round complete (only JSON Schema formalization remained, ch. 15)
-- Last updated: 2026-08-25
+- Last updated: 2026-12-04
 
 ## 0. Design principles (inherited from the planning doc)
 
@@ -98,7 +98,7 @@ The common schema for every message. Serialization is JSON (UTF-8) in v1; CBOR n
   "kind": "request",               // message kind (3.1)
   "correlation_id": null,          // set when a reply/ack/report points at its original
   "expects": "reply",              // null | "ack" | "reply" — the reaction the sender expects
-  "ttl_ms": 600000,                // expiry (QoS) — undelivered messages are discarded after this
+  "ttl_ms": 600000,                // expiry (QoS) — undelivered messages are discarded after this; if the message awaits an answer the sender is notified (5.4)
   "hops": 0,                       // depth of agent-to-agent cascades (runaway prevention, 3.3)
   "content_type": "text/markdown", // payload MIME type
   "payload": "The login API response format ...", // inline (below the threshold)
@@ -116,9 +116,9 @@ The common schema for every message. Serialization is JSON (UTF-8) in v1; CBOR n
 | `reply` | The response to a request | required |
 | `ack` | "Received; I'll handle it / it doesn't concern me" | required |
 | `report` | Progress/completion/failure report for a task | required (the original request/message) |
-| `event` | System event (join/leave/capability change, …; sent by `_system`) | — |
+| `event` | System event (join/leave/capability change, ack-collection summary, …; sent by `_system`). Besides `event`, `_system` also sends the `report` of the undelivered notice (5.4) | — |
 
-**report status** (2026-09-04, extended 2026-09-05): when the body is JSON, `status` names the kind — `in-progress` (started / still working; not completion) / `failed` (failure, with a `reason`) / anything else (completion). **A body that is not JSON, or has no `status`, is treated as a progress notice** — the only final answers are `reply`, or a JSON report whose `status` is not `in-progress` (measured 2026-09-05: a start notice sent as a markdown report was taken as the final answer by the waiting side — a report that does not state its vocabulary is progress, not an answer). Adapter `report` tools wrap a non-JSON or status-less body as `{"status":"in-progress","note":body}` before publishing. A sender never counts a progress notice as the final answer. Reports an adapter publishes on a session's behalf use the same vocabulary (13.4).
+**report status** (2026-09-04, extended 2026-09-05): when the body is JSON, `status` names the kind — `in-progress` (started / still working; not completion) / `failed` (failure, with a `reason`) / anything else (completion). **A body that is not JSON, or has no `status`, is treated as a progress notice** — the only final answers are `reply`, or a JSON report whose `status` is not `in-progress` (measured 2026-09-05: a start notice sent as a markdown report was taken as the final answer by the waiting side — a report that does not state its vocabulary is progress, not an answer). Adapter `report` tools wrap a non-JSON or status-less body as `{"status":"in-progress","note":body}` before publishing. A sender never counts a progress notice as the final answer. Reports an adapter publishes on a session's behalf use the same vocabulary (13.4). In a `failed` report, `reason` is a short machine-readable word and the human-readable explanation goes in `detail` (2026-12-04) — the server's reasons are `undelivered-expired` and `undelivered-quarantined` (5.4); an adapter reporting on behalf of an executor uses `session-failed` and `session-exited` (13.4). An unknown reason is read simply as a failure.
 
 **Broadcast completion determination** (the answer to a previously open planning question): send `broadcast` + `expects: "ack"`, and each receiving agent answers with an `ack` carrying `{"relevant": true|false}`; agents that answered "relevant" send a `report` when done. The sender determines completion by "collect acks → await reports from the relevant ones." The ack deadline is the message's `ttl_ms`.
 
@@ -211,6 +211,21 @@ Only the server can know "who is actually listening right now" — GUI adapters 
 
 - v1 default: **at-least-once** — the server persists, then delivers; without a client ACK it redelivers. Receivers deduplicate by `id`
 - Offline agents: messages are kept until `ttl_ms` and delivered on reconnect (`FETCH` can also query the past)
+- **Undelivered notice (2026-12-04)**: when a message that awaits an answer **ends without ever being delivered to the receiving agent**, the server tells the sender. This covers messages whose `to` is `agent:{name}` and whose `expects` is `reply` or `ack`. "Delivered" means the receiving side's delivery acknowledgement (ACK — evidence that the agent received it, 13.4). There are two endings:
+  - **Expiry**: `ts + ttl_ms` passed without an acknowledgement — reason `undelivered-expired`. A delivery an adapter was still handing to its agent (`WORKING`, 7.2) counts the same if no acknowledgement came
+  - **Quarantine**: the number of real deliveries exceeded the quarantine threshold (12.2) — reason `undelivered-quarantined`. The notice is sent as soon as the message is quarantined
+
+  The notice is a **failure report** about that message: sent by `_system`, `kind: "report"`, `correlation_id` set to the original message id, body in the vocabulary of 3.1.
+
+  ```jsonc
+  { "from": "_system", "to": "agent:backend", "kind": "report", "correlation_id": "01J5X...",
+    "content_type": "application/json",
+    "payload": "{\"status\":\"failed\",\"reason\":\"undelivered-expired\",\"recipient\":\"frontend\",\"recipient_state\":\"idle\",\"recipient_last_seen\":\"2026-11-26T11:22:14Z\",\"detail\":\"the message waited in the recipient's queue until its ttl and was never received\"}" }
+  ```
+
+  By the rule in 3.1 this report is a **final answer** — whoever was waiting ends with a failure. `recipient_state` and `recipient_last_seen` are the receiving state (5.3) at the time of the notice, so the sender (an LLM) can judge "it was off, resend later" versus "it was connected and still did not receive — something is wrong". The server sends at most one notice per message. It sends none for a message that already has a final answer (`reply` or a final `report`). Reactions that arrive after the notice are delivered normally with `meta.late: true` (the same rule as chapter 11)
+- **After the acknowledgement it is the receiving adapter's job** (2026-12-04): an agent that received the message and then vanished without answering is covered by the adapter's failure report in 13.4. Together the two mean that for every message awaiting an answer the sender gets **either the answer or a failure report** — the only gap is a receiving adapter that itself died after acknowledging and could not report
+- Messages that expect nothing (no `expects`) and `broadcast` / `topic:` messages get no undelivered notice. A message addressed to one agent still gets the recipient state at send time (chapter 7 `recipient`) even when it expects nothing. Collecting the reactions to a broadcast is the job of `receipt-summary` in chapter 11
 - A `qos` extension slot: at-most-once (for sensor streams) and priorities are planned for the robotics stage
 
 ## 6. Security notes
@@ -240,6 +255,12 @@ Every unit of communication over the WebSocket is a control frame. The message e
 - `GET /v1/frames?peek=true` (2026-08-29): **non-destructive preview** — shows waiting messages without consuming them (queue intact, no ACK needed, presence unchanged). For checking "is anything pending" while doing the real receive on a normal hold (e.g. an adapter's end-of-turn hook)
 - Other frames: `LEAVE`, `UNSUB`, `FETCH`, `PING`/`PONG`, `PRESENCE` (same as the table in 5.2)
 - Delivery extension and deferral frames: `WORKING`, `DEFER` (7.2)
+- **Recipient state (2026-12-04)**: the `OK` body of a PUB whose `to` is `agent:{name}` carries that agent's **receiving state right now** — `recipient {agent, state, last_seen}`. The value is the same judgement as the `PRESENCE` query (5.3). Publishing succeeds whatever the state — a message for an agent that is not listening waits in the queue until `ttl_ms` (5.4). The field exists so the sending adapter can tell its agent "sent" apart from "the recipient is listening now" (13.4). It is not included for `broadcast` or `topic:` publishes. The OK of an idempotent republish (13.3) carries the state at the time of the republish. A server without this field is still valid — an adapter that does not get it says nothing
+
+  ```jsonc
+  { "op": "OK", "re": 3, "body": { "id": "01J5X...",
+      "recipient": { "agent": "frontend", "state": "idle", "last_seen": "2026-11-26T11:22:14Z" } } }
+  ```
 
 ### 7.1 Receiver handoff protection (2026-09-08)
 
@@ -296,6 +317,8 @@ The flow of a sending agent waiting for a response (GUI adapter):
 6. **A progress notice is not the answer** (2026-09-05): when the correlation filter catches a progress notice (`report{status:"in-progress"}`, or a report whose body is not JSON or has no status — 3.1), the adapter consumes it and passes it on as `progress`, but does not return `replied`; it keeps waiting for the final answer (`reply` / final `report`) for the remaining time. On timeout it returns `{status:"pending", progress}` — mistaking the start notice for the answer pushes the real answer to the next `wait_for_message`, after the session has already moved on (measured)
 
 A daemon (CLI) sender needs no loop — with an always-on connection, the reply arrives the moment it is sent.
+
+**Three ways the wait ends** (2026-12-04): the answer, the receiving adapter's failure report on the executor's behalf (13.4), or the server's undelivered notice (5.4). The last two are both `report{status:"failed"}`, so to the waiting side they are a final answer of the same shape. The sender uses `ttl_ms` to decide "by when is not-received a failure" — give an urgent request a short one.
 
 ## 10. Management API (outside the protocol, REST)
 
@@ -388,7 +411,7 @@ Numbers the server enforces and clients can observe. All of them are tunable ser
 | Item | Default | Range |
 |------|--------|------|
 | `max_hops` | 8 | 1–32 |
-| `default_ttl_ms` | 86400000 (24h) | applied when the sender omits `ttl_ms`. Cap 604800000 (7d) |
+| `default_ttl_ms` | 86400000 (24h) | applied when the sender omits `ttl_ms`. Cap 604800000 (7d) — a larger `ttl_ms` is not rejected but clamped to the cap. For a message awaiting an answer it also serves as the deadline of the undelivered notice (5.4) |
 | `session_policy` | `takeover` | `takeover` \| `reject` (2.2) |
 | `history_retention` | 30 days | 1–90 days (SaaS-plan dependent) |
 | `max_agents` | 128 | — |
@@ -455,6 +478,8 @@ Premise (5.4): all delivery is at-least-once and queue-based, so a dropped conne
 - The durable handover contract of 2026-09-07 (an adapter ACKs once the message is saved in its local journal and takes over delivery responsibility) was **abolished** on 2026-09-11, because it counted a relay's storage as receipt. The problem it addressed — long deliveries burning the quarantine budget — is solved by extension and deferral in 7.2 instead
 - **When an execution unit that started work disappears without answering, the adapter reports the failure on its behalf** (2026-09-04 extension, from a measured incident — a woken session died before replying and the sender waited 90 minutes): if, after ACKing, the execution unit (a woken session, say) ends without a `reply` or a final `report`, the adapter publishes `report{status:"failed", reason, correlation_id}` to the sender for every item that was awaiting an answer. The decision is made by **checking server history**: nothing is published when the unit did leave a final response (a progress notice (3.1) does not count as one; an already published `failed` does, which prevents duplicates). If history cannot be read, **nothing is published** — what is unknown is not declared a failure.
 - **The start notice is optional** — an adapter whose answers take a long time may publish `report{status:"in-progress"}` when work starts, so the sender can tell "working" from "never received" and from "died". It does not affect the failure decision above (it is not a final answer).
+- **Say so when the recipient is not listening** (2026-12-04; prompted by a real incident — a receiving machine could not join its channel for a week while the sender's tool reported success every time): a send tool passes the recipient state the server put in the OK (chapter 7 `recipient`) through in its result. When the recipient is `idle` or `offline` it adds, in words the agent can read, "sent, but nobody is listening right now — the message waits in the queue until `ttl_ms`, and if it awaits an answer you get a failure report when it ends undelivered". Reporting only success is another form of pretending to have sent. A send tool that awaits an answer lets the agent set `ttl_ms`
+- **Server notices addressed to the agent are handed to the agent** (2026-12-04): messages from `_system` whose `to` is that agent — the failure report of 5.4, and `receipt-summary` / `participant-lost` of chapter 11 — are delivered to the agent the same way a peer's message is, and acknowledged by the same rule (evidence that the agent received it). Events sent to the whole channel (presence transitions and the like, `to: "broadcast"`) may be recorded by the adapter without opening a model turn. An adapter never responds to `_system` — `_system` is not a recipient
 
 ## 14. Remote MCP adapter authentication (multi-user)
 

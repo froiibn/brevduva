@@ -216,10 +216,19 @@ impl RecvFilter {
     }
 }
 
+/// 발행 결과 — 서버가 발급한 id와, 지명 전달이면 서버가 OK에 실어 준 받는 쪽의 지금 수신 상태
+/// (PROTOCOL 7장 `recipient`, 2026-12-04). 송신 도구가 "보냈다"와 "받는 쪽이 지금 듣고 있다"를 구분해
+/// 말하는 근거다(13.4). 방송·토픽 발행과 이 필드를 모르는 서버에서는 `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Published {
+    pub id: MessageId,
+    pub recipient: Option<PresenceEntry>,
+}
+
 enum Cmd {
     Publish(
         Box<PublishSpec>,
-        oneshot::Sender<Result<MessageId, ErrBody>>,
+        oneshot::Sender<Result<Published, ErrBody>>,
     ),
     // bool = auto_ack: false면 전달만 하고 확인(ACK)을 유보한다 — Confirm이 마무리 (페이즈 20)
     Recv(RecvFilter, bool, oneshot::Sender<(Envelope, u64)>),
@@ -424,6 +433,14 @@ impl Client {
     /// 싣는다 — 호출자는 크기 제한을 체감하지 않는다. 선검사(기본 256KB)를 통과했는데도
     /// 서버가 msg/too-large를 주면(서버 설정이 더 엄격) 한 번 업로드 후 재시도한다.
     pub async fn publish(&self, spec: PublishSpec) -> Result<MessageId, ErrBody> {
+        self.publish_reporting(spec)
+            .await
+            .map(|published| published.id)
+    }
+
+    /// [`Self::publish`]와 같되 서버가 OK에 실어 준 받는 쪽 상태까지 돌려준다 (PROTOCOL 7장, 2026-12-04) —
+    /// 에이전트에게 결과를 말하는 송신 도구가 쓴다(13.4). id만 필요한 호출자는 `publish`를 쓴다.
+    pub async fn publish_reporting(&self, spec: PublishSpec) -> Result<Published, ErrBody> {
         // spawn: 호출자가 타임아웃으로 future를 떨어뜨려도(어댑터 정직성 규약 13.4의 10s 등)
         // 업로드·발행은 끝까지 진행된다 — "미확인이지만 곧 발행됨" 안내가 거짓이 되지 않게.
         let this = self.clone();
@@ -431,7 +448,7 @@ impl Client {
         handle.await.unwrap_or_else(|_| Err(dead_client_err()))
     }
 
-    async fn publish_flow(&self, mut spec: PublishSpec) -> Result<MessageId, ErrBody> {
+    async fn publish_flow(&self, mut spec: PublishSpec) -> Result<Published, ErrBody> {
         if spec.payload_ref.is_none()
             && spec
                 .payload
@@ -471,7 +488,7 @@ impl Client {
         Ok(())
     }
 
-    async fn publish_raw(&self, spec: PublishSpec) -> Result<MessageId, ErrBody> {
+    async fn publish_raw(&self, spec: PublishSpec) -> Result<Published, ErrBody> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmds
@@ -616,7 +633,7 @@ fn dead_client_err() -> ErrBody {
 struct OutboxEntry {
     client_key: ClientKey,
     envelope: Envelope,
-    resp: Option<oneshot::Sender<Result<MessageId, ErrBody>>>,
+    resp: Option<oneshot::Sender<Result<Published, ErrBody>>>,
 }
 
 enum Pending {
@@ -996,7 +1013,10 @@ impl Actor {
                 if let Some(pos) = self.outbox.iter().position(|e| e.client_key == key) {
                     let mut entry = self.outbox.remove(pos);
                     if let (Some(resp), Some(id)) = (entry.resp.take(), body.id) {
-                        let _ = resp.send(Ok(id));
+                        let _ = resp.send(Ok(Published {
+                            id,
+                            recipient: body.recipient,
+                        }));
                     }
                 }
             }

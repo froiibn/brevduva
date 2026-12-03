@@ -162,6 +162,7 @@ wake_args = ["-p", "{prompt}", "--allowedTools", "mcp__brevduva__*"]  # 이 바�
 - `brv status`의 `runners:`에 쓰려는 러너가 없다: PATH와 알려진 설치 폴더(npm 전역·`~/.local/bin`·Codex 앱 번들 등)에서 못 찾았거나 `--version`이 실패한 것 — `brv wake set --runner codex --command <절대 경로>`로 직접 지정한다
 - `brv status`의 `profile:`에 뜻밖의 경로가 보인다: 등록된 OS 서비스의 프로필을 따른 것이다 — 다른 프로필을 보려면 `BREVDUVA_CONFIG`를 주거나 `--config`를 붙인다
 - CLI로 요청에 회신할 때는 `brv send --to <agent> --reply-to <메시지 id> --payload "…"` — correlation이 실려야 상대의 `wait_for_reply`가 풀린다
+- 보낸 요청에 답이 없다: 송신 도구의 결과에 받는 쪽의 지금 상태(`recipient`)가 실린다 — `idle`·`offline`이면 `note`가 "지금 듣고 있지 않다"고 알려 주고, 메시지는 보존 시간(`ttl_ms`, 기본 24시간)까지 큐에서 기다린다. 끝내 전달되지 못하면 서버(`_system`)가 그 요청에 대한 실패 보고(`undelivered-expired`, 전달이 거듭 실패했으면 `undelivered-quarantined`)를 보낸다 — 급한 요청은 `request`의 `ttl_ms`를 짧게 준다. 서버가 이 기능 이전 버전이면 `recipient`도 통지도 없다
 
 ## 상태
 
