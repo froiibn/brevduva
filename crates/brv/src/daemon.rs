@@ -735,6 +735,8 @@ pub async fn run_with_options(
             config_dir.join("runner-exec"),
         )),
     );
+    // 옛 프로세스가 남긴 수신함 파일의 표는 이 프로세스가 모른다 — 비우고 시작한다(2026-12-12)
+    plane.clear_inboxes();
     let endpoint = match start_local_endpoint(Arc::clone(&plane), shutdown.clone()).await {
         Ok(addr) => Some(addr),
         Err(error) => {
@@ -920,8 +922,9 @@ async fn binding_loop(
         ),
         (Some(_), Some(_)) => String::new(),
     };
+    // 수신함 바인딩(2026-12-12)은 깨우지 않는다 — 리시버가 수신함에 넣고, 턴은 그 러너의 스케줄러가 연다
     let wake = wake
-        .filter(|_| binding.wake_dir.is_some())
+        .filter(|_| binding.wake_dir.is_some() && !binding.inbox)
         .map(|wake| effective_wake(&wake, &binding));
     let mut opts = ClientOptions::new(&server, &binding.channel, &binding.agent, &token);
     opts.description = binding.description.clone();
@@ -1016,6 +1019,12 @@ async fn binding_loop(
                 }
             }
             Some(_) => wake_ready = true,
+            // 수신함 바인딩은 늘 받을 곳이 있다 — 리시버 자신이 수신함에 넣는다(2026-12-12). `wake_ready`는
+            // "무인 몫을 받을 곳이 있다"는 뜻으로 쓴다: 자리를 지키고, 수신함이 가득 차 되돌린 몫만 큐에 남는다
+            None if binding.inbox => {
+                tracing::info!(binding = %binding.label(), "inbox binding — joining the channel; unattended deliveries go to the inbox");
+                wake_ready = true;
+            }
             None => {
                 set_status(
                     &rt,
@@ -1188,6 +1197,11 @@ async fn binding_loop(
                     Routed::Pushed { session } => tracing::info!(
                         binding = %binding.label(), %session,
                         "handed to the attached session's input path — waiting for its receipt"
+                    ),
+                    Routed::Inboxed => tracing::info!(
+                        binding = %binding.label(),
+                        message = %envelope.id.as_ref().map(|id| id.as_str()).unwrap_or_default(),
+                        "put in the inbox — waiting for its receipt"
                     ),
                     Routed::Defer { reason, delay } => {
                         defer_back(&client, &binding, token, delay, &reason).await;
@@ -2530,6 +2544,7 @@ mod tests {
             wake_dir: Some(".".into()),
             wake_command: None,
             wake_args: None,
+            inbox: false,
         }
     }
 
@@ -2717,6 +2732,7 @@ mod tests {
         let codex = Binding {
             wake_command: Some("/usr/bin/codex".into()),
             wake_args: Some(vec!["exec".into(), "{prompt}".into()]),
+            inbox: false,
             ..binding()
         };
         let eff = effective_wake(&global, &codex);

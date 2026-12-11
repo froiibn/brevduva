@@ -51,6 +51,10 @@ pub struct Binding {
     /// 이 바인딩 전용 깨우기 인자 — 없으면 전역 `[wake].args` 상속 (`{prompt}` 치환 동일).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_args: Option<Vec<String>>,
+    /// 무인 몫을 깨우는 대신 **수신함**에 넣는다 (2026-12-12, RECEIVER_DESIGN P5) — 턴을 자기 스케줄러
+    /// (크론·훅)로만 여는 러너(예: CLI가 없는 앱 호스트)용. 켜면 `wake_dir`·러너 명령은 이 바인딩에 쓰이지 않는다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inbox: bool,
 }
 
 impl Binding {
@@ -322,6 +326,7 @@ impl RawConfig {
                 wake_dir: self.wake.as_ref().and_then(|w| w.dir.clone()),
                 wake_command: None,
                 wake_args: None,
+                inbox: false,
             });
         }
         BrvConfig {
@@ -1032,6 +1037,7 @@ mod tests {
             wake_dir: None,
             wake_command: None,
             wake_args: None,
+            inbox: false,
         }
     }
 
@@ -1054,6 +1060,7 @@ mod tests {
                 Binding {
                     wake_command: Some("/usr/bin/codex".into()),
                     wake_args: Some(vec!["exec".into(), "{prompt}".into()]),
+                    inbox: false,
                     ..binding("docs", "myapp")
                 },
             ],

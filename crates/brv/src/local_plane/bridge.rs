@@ -543,6 +543,7 @@ mod tests {
             wake_dir: Some("/tmp".to_owned()),
             wake_command: None,
             wake_args: None,
+            inbox: false,
         }
     }
 

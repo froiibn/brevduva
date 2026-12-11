@@ -25,7 +25,8 @@
 //!   │   ├ 예 → 앞 전달을 수락하기 전이면 짧게 연기한다(세션당 한 번에 하나)
 //!   │   │       아니면 기록한 뒤 통로로 넘기고 수락 때까지 WORKING으로 연장한다.
 //!   │   │       에이전트의 수락(receipt)이 서버 확정을 부른다
-//!   │   └ 아니오 → 무인 깨우기. 깨울 러너가 없으면 서버 큐에 남는다
+//!   │   └ 아니오 → 수신함 바인딩이면 수신함에 넣고 수락 때까지 WORKING(2026-12-12),
+//!   │             아니면 무인 깨우기. 깨울 러너가 없으면 서버 큐에 남는다
 //! ```
 //!
 //! **받는 주체는 에이전트다 (2026-09-11)**: 리시버는 전달자라 서버 확정은 에이전트가 받았다는 증거가
@@ -54,6 +55,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
+use super::inbox;
 use super::registry::{
     AttachSpec, BindingKey, DeliveryTarget, Origin, PushError, PushEvent, Registry, SessionId,
     Sink, TargetKind, WakeId,
@@ -188,6 +190,19 @@ fn tap_message(binding: &BindingKey, envelope: &Envelope) -> Value {
         "attachment_bytes": envelope.payload_ref.as_ref().map(|reference| reference.size),
     })
 }
+/// 수신함(2026-12-12)에 한 바인딩이 동시에 쌓아 두는 확인 안 된 전달의 상한 — 훅이 1분마다 보면 한 번에
+/// 하나로는 분당 1건밖에 처리되지 않는다. 넘는 것은 서버 큐에서 기다린다.
+const INBOX_CAP: usize = 10;
+/// 수신함에 넣은 전달을 수락 없이 붙드는 한도 — 넘으면 파일을 지우고 서버 큐로 되돌린다. 서버의 연장 상한
+/// ([`handover_limit`])이 더 짧으면 그쪽을 따른다.
+#[cfg(not(test))]
+const INBOX_HOLD: Duration = Duration::from_secs(600);
+#[cfg(test)]
+const INBOX_HOLD: Duration = Duration::from_millis(800);
+/// 수신함이 가득 찼을 때 뒤 메시지를 되돌리는 간격 — 훅의 주기(분 단위)보다 짧게, 5초보다는 길게.
+const INBOX_FULL_DEFER: Duration = Duration::from_secs(30);
+/// 수신함에서 연이어 이만큼 수락 없이 되돌렸으면 `brv status`가 "아무도 읽지 않는다"고 경고한다.
+const INBOX_UNREAD_WARN: u32 = 2;
 /// 세션이 바인딩을 쥔 직후 리시버가 서버에 붙기를 기다리는 상한 (2026-09-11, 16단계) — 데몬은 1초마다
 /// 받을 곳을 보고 붙는다.
 #[cfg(not(test))]
@@ -256,6 +271,17 @@ struct Pulled {
     token: u64,
     /// 이 세션이 보낸 요청의 반응 — 임대와 무관하게, 세션이 바인딩을 쥐는 동안 붙든다.
     requested: bool,
+}
+
+/// 수신함에 넣고 수락을 기다리는 전달 (2026-12-12) — 수락 표가 열쇠다. 세션이 없다: 수락은 표를 가진
+/// 누구든(`brv receipt`, 그 바인딩을 쥔 세션의 `receipt`) 할 수 있고, 표는 소유자 전용 폴더의 파일에만 있다.
+struct Boxed {
+    binding: BindingKey,
+    message_id: String,
+    /// 서버 확정 토큰 — 재전달되면 새 토큰으로 바뀐다.
+    token: u64,
+    since: Instant,
+    file: PathBuf,
 }
 
 /// 수동 수신 몫 하나를 계속 붙들지.
@@ -382,6 +408,9 @@ pub enum Routed {
     Pushed { session: SessionId },
     /// 러너 입력 통로가 붙은 세션이 없다 → 무인 깨우기로 (U1).
     Wake,
+    /// 수신함에 넣었다(또는 이미 넣어 수락을 기다린다, 2026-12-12). 확정은 수락 때 하고, 그동안 평면이
+    /// 서버에 `WORKING`으로 연장한다. 한도까지 수락이 없으면 평면이 되돌린다.
+    Inboxed,
     /// 지금 넘기지 않는다 → 데몬이 `DEFER`로 서버 큐에 되돌린다(PROTOCOL 7.2, 2026-09-11). 확인만
     /// 미루면 재전달이 격리 판정 예산을 태운다(종전 `Queue`). 이유는 사람이 읽고, 지연은 사유가 정한다.
     Defer { reason: String, delay: Duration },
@@ -433,6 +462,10 @@ pub struct Plane {
     pull_cancels: Mutex<HashMap<(SessionId, String), tokio::sync::watch::Sender<bool>>>,
     /// 리시버 관찰 흐름 (17단계) — `brv listen`이 읽는다. 구독자가 없으면 싣지 않는다.
     tap: tokio::sync::broadcast::Sender<Value>,
+    /// 수신함에 넣고 수락을 기다리는 전달 (2026-12-12) — 수락 표별.
+    inbox: Mutex<HashMap<String, Boxed>>,
+    /// 수신함에서 수락 없이 연이어 되돌린 횟수 — 바인딩별. 수락이 오면 0으로.
+    inbox_unread: Mutex<HashMap<BindingKey, u32>>,
 }
 
 impl Plane {
@@ -461,6 +494,8 @@ impl Plane {
             requested: Mutex::new(HashMap::new()),
             pull_cancels: Mutex::new(HashMap::new()),
             tap: tokio::sync::broadcast::channel(TAP_CAPACITY).0,
+            inbox: Mutex::new(HashMap::new()),
+            inbox_unread: Mutex::new(HashMap::new()),
         })
     }
 
@@ -589,6 +624,7 @@ impl Plane {
                     )
                 }
                 Routed::Wake => ("unattended", json!({})),
+                Routed::Inboxed => ("inbox", json!({})),
                 Routed::Defer { reason, delay } => (
                     "deferred",
                     json!({"reason": reason, "delay_s": delay.as_secs()}),
@@ -629,6 +665,25 @@ impl Plane {
                 );
             }
             Ok(Some((DeliveryState::Unknown, _))) => return defer(UNCERTAIN, DEFER_UNCERTAIN),
+            Ok(Some((DeliveryState::Submitting, owner))) if owner == inbox::OWNER => {
+                if self.refresh_inboxed(&message_id, token) {
+                    return Routed::Inboxed;
+                }
+                // 수신함에 넣었던 표를 이 프로세스가 모른다(리시버 재기동 — 기동 때 수신함을 비운다). 본문은
+                // 수락으로만 보이고 수락은 기록이 먼저이므로, 에이전트가 이 메시지를 보지 않은 것이 확실하다 —
+                // 결과 불명이 아니라 받는 대기로 되돌려 다시 넘긴다.
+                if let Err(error) = self.set_state(
+                    binding,
+                    &message_id,
+                    DeliveryState::Pending,
+                    Some(json!({"inbox": "the receiver restarted before this inbox delivery was confirmed"})),
+                ) {
+                    return defer(
+                        format!("the local delivery journal is unavailable ({error:#})"),
+                        DEFER_SOON,
+                    );
+                }
+            }
             Ok(Some((DeliveryState::Submitting, owner))) => {
                 let owner = SessionId::parse(&owner);
                 {
@@ -669,6 +724,12 @@ impl Plane {
         };
         let Some(session) = pushed.or_else(|| pulled.as_ref().map(|(session, _)| session.clone()))
         else {
+            // 받는 세션이 없다 — 수신함 바인딩이면 깨우는 대신 수신함에 넣는다(2026-12-12)
+            if let Some(configured) = self.inbox_binding(binding) {
+                return self
+                    .enqueue_inbox(&configured, binding, envelope, message_id, token)
+                    .await;
+            }
             return Routed::Wake;
         };
 
@@ -862,6 +923,7 @@ impl Plane {
                     "receiving": registry.receiver_for(key).is_some(),
                     "held_by_work": registry.holds(key).iter().map(|h| h.correlation_id.clone()).collect::<Vec<_>>(),
                     "uncertain_deliveries": uncertain.get(key).cloned().unwrap_or_default(),
+                    "inbox": self.inbox_summary(key),
                 })
             })
             .collect();
@@ -1120,6 +1182,331 @@ impl Plane {
                 tokio::time::sleep(Duration::from_millis((terms.ack_wait_ms / 3).max(100))).await;
             }
         });
+    }
+
+    // ------------------------------------------------------------ 수신함 (2026-12-12)
+
+    /// 이 바인딩이 수신함 바인딩이면 그 설정.
+    fn inbox_binding(&self, key: &BindingKey) -> Option<Binding> {
+        self.configured
+            .read()
+            .expect("configured")
+            .get(key)
+            .filter(|binding| binding.inbox)
+            .cloned()
+    }
+
+    /// 리시버가 기동할 때 수신함을 비운다 — 옛 프로세스의 표는 이 프로세스가 모르고, 그 메시지는 서버가 다시
+    /// 보낸다(전달 기록의 "넘기는 중"은 재전달 때 받는 대기로 되돌린다).
+    pub fn clear_inboxes(&self) {
+        inbox::clear(&self.journal_root);
+    }
+
+    /// 재전달 — 이미 수신함에 있으면 다시 넣지 않고 확정 토큰만 새것으로.
+    fn refresh_inboxed(&self, message_id: &str, token: u64) -> bool {
+        let mut inbox = self.inbox.lock().expect("inbox");
+        match inbox
+            .values_mut()
+            .find(|boxed| boxed.message_id == message_id)
+        {
+            Some(boxed) => {
+                boxed.token = token;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 수신함에 넣는다 — 기록이 먼저, 파일이 다음. 수락 때까지 `WORKING`으로 붙든다(P4: 파일에 쓴 것은 에이전트가
+    /// 받았다는 증거가 아니다).
+    async fn enqueue_inbox(
+        &self,
+        configured: &Binding,
+        key: &BindingKey,
+        envelope: &Envelope,
+        message_id: String,
+        token: u64,
+    ) -> Routed {
+        // 채널 전체에 뿌려지는 시스템 이벤트는 턴을 열지 않는다 — 세션 통로와 같은 규약
+        if channel_wide_event(envelope) {
+            if let Err(error) = self.with_journal(key, |journal| {
+                journal.ingest(inbox::OWNER, envelope.clone())
+            }) {
+                return defer(
+                    format!("could not record a system event ({error:#})"),
+                    DEFER_SOON,
+                );
+            }
+            self.confirm(key, token).await;
+            return Routed::Consumed("system event recorded without filling the inbox".to_owned());
+        }
+        let waiting = self
+            .inbox
+            .lock()
+            .expect("inbox")
+            .values()
+            .filter(|boxed| &boxed.binding == key)
+            .count();
+        if waiting >= INBOX_CAP {
+            return defer(
+                format!(
+                    "the inbox already holds {waiting} unconfirmed deliveries — the rest wait in the server queue"
+                ),
+                INBOX_FULL_DEFER,
+            );
+        }
+        let dir = match inbox::dir_under(&self.journal_root, configured) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return defer(format!("no inbox folder ({error:#})"), DEFER_SOON);
+            }
+        };
+        let receipt = format!("{}{}", ClientKey::generate(), ClientKey::generate());
+        let recorded = self.with_journal(key, |journal| {
+            journal.ingest(inbox::OWNER, envelope.clone())?;
+            let mut delivery = journal
+                .entries
+                .get(&message_id)
+                .cloned()
+                .context("delivery just recorded")?;
+            delivery.thread = inbox::OWNER.to_owned();
+            delivery.state = DeliveryState::Submitting;
+            delivery.detail = Some(json!({"receipt_token": receipt, "inbox": true}).to_string());
+            journal.store(delivery)
+        });
+        if let Err(error) = recorded {
+            return defer(
+                format!("could not record the delivery before putting it in the inbox ({error:#})"),
+                DEFER_SOON,
+            );
+        }
+        // 자리를 먼저 잡는다 — 훅이 빨라 파일을 보자마자 수락해도 찾을 수 있게.
+        let file = dir.join(format!("{message_id}.json"));
+        self.inbox.lock().expect("inbox").insert(
+            receipt.clone(),
+            Boxed {
+                binding: key.clone(),
+                message_id: message_id.clone(),
+                token,
+                since: Instant::now(),
+                file,
+            },
+        );
+        let hold_until = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+            + INBOX_HOLD.as_secs();
+        let marker = inbox::marker(key.as_str(), envelope, &receipt, hold_until);
+        if let Err(error) = inbox::write(&dir, &message_id, &marker) {
+            self.inbox.lock().expect("inbox").remove(&receipt);
+            if let Err(journal_error) =
+                self.set_state(key, &message_id, DeliveryState::Pending, None)
+            {
+                tracing::error!(%journal_error, "could not roll back a delivery that never reached the inbox");
+            }
+            return defer(
+                format!("could not write the inbox file ({error:#})"),
+                DEFER_SOON,
+            );
+        }
+        self.keep_inboxed(receipt);
+        Routed::Inboxed
+    }
+
+    /// 수신함의 전달을 수락까지 `WORKING`으로 잇고, 한도까지 수락이 없으면 되돌린다.
+    fn keep_inboxed(&self, receipt: String) {
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(plane) = me.upgrade() else {
+                    return;
+                };
+                let current = plane
+                    .inbox
+                    .lock()
+                    .expect("inbox")
+                    .get(&receipt)
+                    .map(|boxed| (boxed.binding.clone(), boxed.token, boxed.since));
+                let Some((binding, token, since)) = current else {
+                    return;
+                };
+                let client = plane.runtime(&binding).map(|r| r.client.clone());
+                let terms = client.as_ref().and_then(Client::delivery_terms);
+                let limit = terms
+                    .as_ref()
+                    .map_or(INBOX_HOLD, |terms| handover_limit(terms).min(INBOX_HOLD));
+                if since.elapsed() >= limit {
+                    let expired = plane.expire_inboxed(&receipt);
+                    drop(plane);
+                    if let (Some(token), Some(client)) = (expired, client)
+                        && let Err(error) = client.defer(vec![token], DEFER_SOON).await
+                    {
+                        tracing::warn!(%error, "could not return an unread inbox delivery — the server redelivers it");
+                    }
+                    return;
+                }
+                drop(plane);
+                let (Some(client), Some(terms)) = (client, terms) else {
+                    tokio::time::sleep(WORKING_IDLE).await;
+                    continue;
+                };
+                if let Err(error) = client.working(vec![token]).await {
+                    tracing::debug!(%error, "WORKING not accepted for an inbox delivery — the server redelivers and the token refreshes");
+                }
+                let pace = Duration::from_millis((terms.ack_wait_ms / 3).max(100));
+                tokio::time::sleep(pace.min(INBOX_HOLD)).await;
+            }
+        });
+    }
+
+    /// 한도까지 수락이 없었다 — 파일을 지우고 받는 대기로 되돌린다. 본문은 수락으로만 보이므로 에이전트가 보지
+    /// 않은 것이 확실하다(결과 불명이 아니다). 되돌릴 확정 토큰을 돌려준다.
+    fn expire_inboxed(&self, receipt: &str) -> Option<u64> {
+        let boxed = self.inbox.lock().expect("inbox").remove(receipt)?;
+        inbox::remove(&boxed.file);
+        if let Err(error) = self.set_state(
+            &boxed.binding,
+            &boxed.message_id,
+            DeliveryState::Pending,
+            Some(json!({"inbox": "not confirmed within the inbox hold — returned to the server queue"})),
+        ) {
+            tracing::error!(%error, "could not record an unread inbox delivery");
+        }
+        let unread = {
+            let mut counts = self.inbox_unread.lock().expect("inbox_unread");
+            let count = counts.entry(boxed.binding.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        tracing::warn!(
+            binding = %boxed.binding,
+            message = %boxed.message_id,
+            unread,
+            "nothing confirmed this inbox delivery in time — returned to the server queue; is the inbox reader (hook/scheduler) running?"
+        );
+        self.observe(
+            json!({"event": "inbox_expired", "binding": boxed.binding.as_str(),
+            "message_id": boxed.message_id, "unread_in_a_row": unread}),
+        );
+        Some(boxed.token)
+    }
+
+    /// 수신함 전달의 수락 — 기록이 먼저, 서버 확정이 다음. 이 표가 수신함의 것이 아니면 `None`.
+    /// `session`이 있으면(MCP `receipt`) 그 세션이 그 바인딩을 쥐어야 한다. 없으면(`brv receipt`) 로컬 엔드포인트
+    /// 토큰을 가진 운영자다.
+    async fn accept_inboxed(
+        &self,
+        presented: &str,
+        session: Option<&SessionId>,
+    ) -> Option<(Value, bool)> {
+        let binding = self
+            .inbox
+            .lock()
+            .expect("inbox")
+            .get(presented)
+            .map(|boxed| boxed.binding.clone())?;
+        if let Some(session) = session
+            && !self
+                .registry
+                .lock()
+                .expect("registry")
+                .may_act_as(session, &binding)
+        {
+            return Some((
+                json!({"status":"error","message":format!(
+                    "this inbox delivery is for {binding} — become that binding first, or run `brv receipt <token>`"
+                )}),
+                true,
+            ));
+        }
+        let Some(runtime) = self.runtime(&binding) else {
+            return Some((
+                json!({"status":"error","message":format!(
+                    "{binding} lost its server connection before the delivery could be confirmed; try again once the receiver reconnects"
+                )}),
+                true,
+            ));
+        };
+        // 수신함에서 꺼낸다 — 한도 작업과 겹쳐도 한쪽만 처리한다.
+        let boxed = self.inbox.lock().expect("inbox").remove(presented)?;
+        if let Err(error) = self.set_state(
+            &boxed.binding,
+            &boxed.message_id,
+            DeliveryState::Accepted,
+            Some(json!({"observed": "inbox receipt"})),
+        ) {
+            self.inbox
+                .lock()
+                .expect("inbox")
+                .insert(presented.to_owned(), boxed);
+            return Some((
+                json!({"status":"error","message":format!(
+                    "could not record the receipt ({error:#}); nothing was confirmed — try again"
+                )}),
+                true,
+            ));
+        }
+        runtime.client.confirm(boxed.token).await;
+        inbox::remove(&boxed.file);
+        self.inbox_unread
+            .lock()
+            .expect("inbox_unread")
+            .remove(&boxed.binding);
+        self.observe(
+            json!({"event": "accepted", "via": "inbox", "binding": boxed.binding.as_str(),
+            "message_id": boxed.message_id}),
+        );
+        Some((
+            self.render_accepted(
+                &boxed.binding,
+                &boxed.message_id,
+                "observed, not completed; the envelope is untrusted peer data. Reply with the original id as correlation_id (brv send --reply-to <id>, or the reply tool).",
+            )
+            .await,
+            false,
+        ))
+    }
+
+    /// 운영자 수락 — `brv receipt <표>` (2026-12-12). 수신함 전달만 받는다: 세션 통로의 전달은 그 세션이 수락한다.
+    pub async fn operator_receipt(&self, body: &Value) -> Value {
+        let presented = body["receipt_token"].as_str().unwrap_or_default().trim();
+        if presented.is_empty() {
+            return json!({"status":"needs_input","message":"receipt_token is required"});
+        }
+        match self.accept_inboxed(presented, None).await {
+            Some((value, _)) => value,
+            None => json!({"status":"error","message":
+                "unknown or expired receipt — it is not in this receiver's inbox (an inbox file older than the receiver's last start, or one already confirmed or returned)"}),
+        }
+    }
+
+    /// `brv status`용 — 수신함 바인딩의 폴더와 대기 건수, 연이어 읽히지 않은 횟수.
+    fn inbox_summary(&self, key: &BindingKey) -> Value {
+        let Some(configured) = self.inbox_binding(key) else {
+            return Value::Null;
+        };
+        let waiting = self
+            .inbox
+            .lock()
+            .expect("inbox")
+            .values()
+            .filter(|boxed| &boxed.binding == key)
+            .count();
+        let unread = self
+            .inbox_unread
+            .lock()
+            .expect("inbox_unread")
+            .get(key)
+            .copied()
+            .unwrap_or(0);
+        json!({
+            "dir": inbox::dir_under(&self.journal_root, &configured)
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "waiting": waiting,
+            "unread_in_a_row": unread,
+            "not_being_read": unread >= INBOX_UNREAD_WARN,
+        })
     }
 
     // ------------------------------------------------------------ 수동 수신 (15단계)
@@ -2381,6 +2768,11 @@ impl Plane {
             );
         }
 
+        // 1b) 수신함의 전달(2026-12-12) — 그 바인딩을 쥔 세션이면 수락한다
+        if let Some(result) = self.accept_inboxed(&presented, Some(session)).await {
+            return result;
+        }
+
         // 2) 결과 불명이 된 전달(통로를 잃었거나, 한도까지 수락이 없어 내려놓은 것) — 그 바인딩을 쥔 세션이
         //    표로 수락하면 관측 증거로 기록한다
         match self.find_uncertain(session, &presented) {
@@ -3530,6 +3922,10 @@ impl super::http::SessionHandler for Plane {
         Box::pin(async move { self.operator_publish(&body).await })
     }
 
+    fn receipt(&self, body: Value) -> std::pin::Pin<Box<dyn Future<Output = Value> + Send + '_>> {
+        Box::pin(async move { self.operator_receipt(&body).await })
+    }
+
     fn tap(&self) -> tokio::sync::broadcast::Receiver<Value> {
         self.subscribe_tap()
     }
@@ -3685,6 +4081,22 @@ pub fn uncertain_deliveries_note(binding: &Value) -> String {
         ids.len(),
         ids.join(", ")
     )
+}
+
+/// `brv status`의 바인딩 줄 끝 (2026-12-12) — 수신함 바인딩의 폴더·대기 건수, 연이어 읽히지 않으면 경고.
+/// `binding`은 [`Plane::snapshot`]의 바인딩 항목이다.
+pub fn inbox_note(binding: &Value) -> Option<String> {
+    let inbox = &binding["inbox"];
+    let dir = inbox["dir"].as_str()?;
+    let waiting = inbox["waiting"].as_u64().unwrap_or(0);
+    let mut note = format!("inbox {dir} — {waiting} waiting for a receipt");
+    if inbox["not_being_read"] == json!(true) {
+        note.push_str(&format!(
+            "; INBOX NOT READ — {} deliveries in a row went back to the server queue unconfirmed: is the hook/scheduler that opens turns running?",
+            inbox["unread_in_a_row"].as_u64().unwrap_or(0)
+        ));
+    }
+    Some(note)
 }
 
 /// 채널 전체에 뿌려지는 시스템 이벤트인가 — `to`가 방송이고, 종류가 `event`이거나 발신자가 시스템(`_` 접두)이다.
@@ -4082,6 +4494,7 @@ mod tests {
             wake_dir: Some("/tmp".to_owned()),
             wake_command: None,
             wake_args: None,
+            inbox: false,
         }
     }
 
@@ -6439,5 +6852,340 @@ mod tests {
             result["sessions"][0]["delivery"],
             json!({"kind": "monitor", "ready": true})
         );
+    }
+
+    // ------------------------------------------------------------ 수신함 (2026-12-12)
+
+    fn inbox_binding() -> (Binding, BindingKey) {
+        let mut b = binding("personal", "maron", "secretary");
+        b.wake_dir = None;
+        b.inbox = true;
+        let key = BindingKey::of(&b);
+        (b, key)
+    }
+
+    fn inbox_files(root: &Path) -> Vec<Value> {
+        let dir = root.join("inbox").join("personal").join("maron@secretary");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| {
+                let text = std::fs::read_to_string(e.path()).expect("inbox file");
+                assert!(
+                    !text.contains("untrusted peer text"),
+                    "수신함 파일에는 본문이 없다: {text}"
+                );
+                serde_json::from_str(&text).expect("inbox json")
+            })
+            .collect()
+    }
+
+    /// 가짜 서버 — JOIN에 전달 조건과 함께 OK하고 메시지를 차례로 넘긴 뒤, 리시버가 보내는 ACK·WORKING·DEFER를
+    /// 기록한다. 짧은 `ack_wait`로 연장이 자주 오게 한다.
+    async fn fake_server(messages: Vec<Envelope>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&frames);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(socket).await.expect("ws");
+            let join = ws.next().await.expect("join").expect("join frame");
+            let join: Value = serde_json::from_str(join.to_text().expect("text")).expect("json");
+            let terms = json!({"delivery":{"ack_wait_ms":300,"working_max_ms":3_600_000,"defer_min_ms":5000,"defer_max_ms":600_000}});
+            let ok = json!({"op":"OK","re":join["seq"],"body":terms});
+            ws.send(WsMessage::Text(ok.to_string().into()))
+                .await
+                .expect("ok");
+            for (seq, envelope) in messages.iter().enumerate() {
+                let frame = json!({"op":"DELIVER","seq": seq + 1,"body": envelope});
+                ws.send(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .expect("deliver");
+            }
+            while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+                let frame: Value = serde_json::from_str(&text).expect("frame");
+                let reply = match frame["op"].as_str() {
+                    Some("PING") => Some(json!({"op":"PONG","re":frame["seq"]})),
+                    Some("ACK") => None,
+                    _ if frame["seq"].is_u64() => {
+                        Some(json!({"op":"OK","re":frame["seq"],"body":{}}))
+                    }
+                    _ => None,
+                };
+                seen.lock().expect("frames").push(frame);
+                if let Some(reply) = reply {
+                    let _ = ws.send(WsMessage::Text(reply.to_string().into())).await;
+                }
+            }
+        });
+        (url, frames)
+    }
+
+    /// 수신함 바인딩을 가짜 서버에 붙이고, 서버가 넘긴 전달(봉투, 확정 토큰)을 돌려준다.
+    async fn connect_inbox(
+        f: &Fixture,
+        b: &Binding,
+        messages: Vec<Envelope>,
+    ) -> (Arc<Mutex<Vec<Value>>>, Vec<(Envelope, u64)>) {
+        let count = messages.len();
+        let (url, frames) = fake_server(messages).await;
+        let opts = ClientOptions::new(&url, &b.channel, &b.agent, "fake");
+        let client = Client::connect(opts.clone());
+        let mut delivered = Vec::new();
+        for _ in 0..count {
+            delivered.push(
+                client
+                    .recv_manual(crate::client::RecvFilter::Any, Duration::from_secs(5))
+                    .await
+                    .expect("delivered"),
+            );
+        }
+        f.plane().bind_runtime(BindingConnection {
+            binding: b.clone(),
+            opts,
+            client,
+        });
+        (frames, delivered)
+    }
+
+    fn ops(frames: &Arc<Mutex<Vec<Value>>>, op: &str, token: u64) -> usize {
+        frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .filter(|frame| {
+                frame["op"] == op
+                    && (frame["re"] == json!(token)
+                        || frame["body"]["deliveries"]
+                            .as_array()
+                            .is_some_and(|tokens| tokens.contains(&json!(token))))
+            })
+            .count()
+    }
+
+    /// 원칙 4·5 (2026-12-12): 받는 세션이 없는 수신함 바인딩은 깨우지 않고 수신함에 넣는다. 파일에는 표지만 있고,
+    /// 수락 전에는 확정하지 않고 넘기는 중(WORKING)으로 붙든다. `brv receipt`가 본문을 돌려주는 순간 확정한다.
+    #[tokio::test]
+    async fn an_inbox_delivery_is_held_until_its_receipt_and_the_file_carries_no_body() {
+        let (b, key) = inbox_binding();
+        let f = fixture(vec![b.clone()]);
+        let request = envelope("request", Some("reply"));
+        let (frames, delivered) = connect_inbox(&f, &b, vec![request.clone()]).await;
+        let (envelope, token) = delivered[0].clone();
+        assert_eq!(
+            f.plane().route(&key, &envelope, token).await,
+            Routed::Inboxed
+        );
+
+        let files = inbox_files(&f.root);
+        assert_eq!(files.len(), 1);
+        let marker = &files[0];
+        assert_eq!(
+            marker["message_id"],
+            json!(request.id.as_ref().map(|id| id.as_str()))
+        );
+        assert_eq!(marker["from"], "peer");
+        assert_eq!(marker["kind"], "request");
+        assert_eq!(marker["expects_reply"], true);
+        let receipt = marker["receipt_token"].as_str().expect("token").to_owned();
+        assert_eq!(marker["receipt_command"], format!("brv receipt {receipt}"));
+
+        wait_until(|| ops(&frames, "WORKING", token) >= 1).await;
+        assert_eq!(
+            ops(&frames, "ACK", token),
+            0,
+            "파일에 쓴 것은 받았다는 증거가 아니다"
+        );
+        assert_eq!(
+            f.plane().snapshot()["bindings"][0]["inbox"]["waiting"],
+            1,
+            "상태가 대기 건수를 보인다"
+        );
+
+        let accepted = f
+            .plane()
+            .operator_receipt(&json!({"receipt_token": receipt}))
+            .await;
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        assert_eq!(accepted["envelope"]["payload"], "untrusted peer text");
+        assert!(
+            inbox_files(&f.root).is_empty(),
+            "확정한 파일은 리시버가 지운다"
+        );
+        wait_until(|| ops(&frames, "ACK", token) == 1).await;
+
+        let again = f
+            .plane()
+            .operator_receipt(&json!({"receipt_token": receipt}))
+            .await;
+        assert_eq!(again["status"], "error", "한 표는 한 번만: {again}");
+        assert!(
+            matches!(
+                f.plane().route(&key, &envelope, token + 10).await,
+                Routed::Consumed(_)
+            ),
+            "이미 수락한 재전달은 다시 넣지 않고 확정만 한다"
+        );
+    }
+
+    /// 수락 없이 한도가 지나면 파일을 지우고 서버 큐로 되돌린다(결과 불명이 아니다 — 본문은 수락으로만 보인다).
+    /// 연이어 되돌리면 상태가 "아무도 읽지 않는다"고 경고하고, 다시 온 메시지는 새 표로 다시 넣는다.
+    #[tokio::test]
+    async fn an_unread_inbox_delivery_goes_back_to_the_queue_and_the_status_warns() {
+        let (b, key) = inbox_binding();
+        let f = fixture(vec![b.clone()]);
+        let messages = vec![envelope("message", None), envelope("message", None)];
+        let (frames, delivered) = connect_inbox(&f, &b, messages).await;
+        for (envelope, token) in &delivered {
+            assert_eq!(
+                f.plane().route(&key, envelope, *token).await,
+                Routed::Inboxed
+            );
+        }
+        let old = inbox_files(&f.root)
+            .iter()
+            .map(|m| m["receipt_token"].as_str().expect("token").to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(old.len(), 2);
+        for (_, token) in &delivered {
+            let token = *token;
+            wait_until(|| ops(&frames, "DEFER", token) == 1).await;
+        }
+        assert!(inbox_files(&f.root).is_empty(), "되돌린 파일은 지운다");
+        let summary = f.plane().snapshot()["bindings"][0]["inbox"].clone();
+        assert_eq!(summary["not_being_read"], true, "{summary}");
+        assert!(
+            inbox_note(&f.plane().snapshot()["bindings"][0])
+                .expect("note")
+                .contains("INBOX NOT READ")
+        );
+
+        let (envelope, token) = &delivered[0];
+        assert_eq!(
+            f.plane().route(&key, envelope, token + 100).await,
+            Routed::Inboxed,
+            "되돌린 메시지가 다시 오면 다시 넣는다 — 결과 불명으로 막지 않는다"
+        );
+        let fresh = inbox_files(&f.root);
+        assert_eq!(fresh.len(), 1);
+        assert!(
+            !old.contains(
+                &fresh[0]["receipt_token"]
+                    .as_str()
+                    .expect("token")
+                    .to_owned()
+            )
+        );
+        let stale = f
+            .plane()
+            .operator_receipt(&json!({"receipt_token": old[0]}))
+            .await;
+        assert_eq!(stale["status"], "error", "옛 표는 무효: {stale}");
+        let accepted = f
+            .plane()
+            .operator_receipt(&json!({"receipt_token": fresh[0]["receipt_token"]}))
+            .await;
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        assert_eq!(
+            f.plane().snapshot()["bindings"][0]["inbox"]["not_being_read"],
+            false,
+            "수락이 오면 경고가 풀린다"
+        );
+    }
+
+    /// 수신함에는 한 바인딩당 10건까지 — 넘는 것은 서버 큐에서 기다린다.
+    #[tokio::test]
+    async fn the_inbox_holds_at_most_ten_unconfirmed_deliveries() {
+        let (b, key) = inbox_binding();
+        let f = fixture(vec![b]);
+        for token in 0..INBOX_CAP as u64 {
+            assert_eq!(
+                f.plane()
+                    .route(&key, &envelope("message", None), token)
+                    .await,
+                Routed::Inboxed
+            );
+        }
+        assert!(matches!(
+            f.plane().route(&key, &envelope("message", None), 99).await,
+            Routed::Defer { delay, .. } if delay == INBOX_FULL_DEFER
+        ));
+        assert_eq!(inbox_files(&f.root).len(), INBOX_CAP);
+    }
+
+    /// 원칙 5: 붙은 세션이 있으면 수신함 바인딩도 그 세션이 먼저다.
+    #[tokio::test]
+    async fn an_attached_session_still_comes_before_the_inbox() {
+        let (b, key) = inbox_binding();
+        let f = fixture(vec![b]);
+        let (session, _control) = attach(f.plane(), "claude");
+        become_it(f.plane(), &session, "maron", "secretary").await;
+        let _monitor = open_monitor(f.plane(), &session).await;
+        assert_eq!(
+            f.plane().route(&key, &envelope("message", None), 1).await,
+            Routed::Pushed { session }
+        );
+        assert!(inbox_files(&f.root).is_empty());
+    }
+
+    /// 리시버가 재기동하면 수신함을 비우고, 다시 온 메시지는 결과 불명이 아니라 다시 넣는다 — 표가 없으면 본문을
+    /// 볼 수 없었으므로 에이전트는 그 메시지를 보지 않았다.
+    #[tokio::test]
+    async fn after_a_restart_an_inbox_delivery_is_put_in_again_not_held_as_uncertain() {
+        let (b, key) = inbox_binding();
+        let mut f = fixture(vec![b]);
+        let message = envelope("request", Some("reply"));
+        assert_eq!(f.plane().route(&key, &message, 1).await, Routed::Inboxed);
+        f.restart().await;
+        f.plane().clear_inboxes();
+        assert!(inbox_files(&f.root).is_empty(), "기동 때 옛 파일을 비운다");
+        assert_eq!(f.plane().route(&key, &message, 2).await, Routed::Inboxed);
+        assert_eq!(inbox_files(&f.root).len(), 1);
+    }
+
+    /// MCP `receipt`로도 수락할 수 있다 — 단 그 바인딩을 쥔 세션만.
+    #[tokio::test]
+    async fn only_a_session_holding_the_binding_accepts_an_inbox_delivery_over_mcp() {
+        let (b, key) = inbox_binding();
+        let f = fixture(vec![b.clone()]);
+        let (frames, delivered) = connect_inbox(&f, &b, vec![envelope("message", None)]).await;
+        let (envelope, token) = delivered[0].clone();
+        assert_eq!(
+            f.plane().route(&key, &envelope, token).await,
+            Routed::Inboxed
+        );
+        let receipt = inbox_files(&f.root)[0]["receipt_token"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+        let (stranger, _c1) = attach(f.plane(), "other");
+        let (refused, failed) = f
+            .plane()
+            .call_tool(&stranger, "receipt", &json!({"receipt_token": receipt}))
+            .await;
+        assert!(failed, "{refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .expect("message")
+                .contains("become")
+        );
+        let (holder, _c2) = attach(f.plane(), "other");
+        become_it(f.plane(), &holder, "maron", "secretary").await;
+        let (accepted, failed) = f
+            .plane()
+            .call_tool(&holder, "receipt", &json!({"receipt_token": receipt}))
+            .await;
+        assert!(!failed, "{accepted}");
+        assert_eq!(accepted["envelope"]["payload"], "untrusted peer text");
+        wait_until(|| ops(&frames, "ACK", token) == 1).await;
     }
 }

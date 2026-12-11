@@ -143,5 +143,6 @@ fn binding_for(org: &str, agent: &str, channel: &str, description: &str) -> Bind
         wake_dir: None,
         wake_command: None,
         wake_args: None,
+        inbox: false,
     }
 }

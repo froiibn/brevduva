@@ -120,6 +120,20 @@ Good to know:
 - **Updating is just the install one-liner** — the installer drops the new binary and restarts the daemon, but on a machine whose service was registered from a different path (say the service at `C:revduvarv.exe` while the installer writes to `%USERPROFILE%\.localin`) the restart used to bring the old code back. The binary the service runs is now aligned with the new one before restarting (only when the versions differ; the old file is parked as `.old`), so nobody has to copy files by hand. When it happens you see `service binary updated: …`
 - **One unusable binding no longer blocks the rest** — a binding with no token or no `wake_dir` is skipped and the others keep receiving. Skipped bindings appear in `brv status` with the reason (`wake_dir unset — brv wake set --dir <project> --binding …`). Only when none are usable does the daemon refuse to start. On Windows a failed start now leaves a non-zero service exit code and writes the reason to `daemon-service.log` — it does not stop silently
 
+### Inbox — runners that open turns only from their own scheduler
+
+An app host without a CLI (an agent app whose turns open only from chat, a scheduled cron or a hook) gives the daemon no command to launch, so the wake above cannot reach it. Put such a binding's deliveries in an **inbox** instead:
+
+```sh
+brv wake set --inbox --binding maron@secretary    # undo: --no-inbox
+```
+
+- The daemon writes **one `<message id>.json` file per message** into the folder `brv status` shows (`inbox/<org>/<agent>@<channel>/` under the config directory). The file holds the id, sender, kind, correlation and `receipt_token` — **no body**. The `.json` files in the folder are exactly the deliveries not yet confirmed: the daemon creates and deletes them, and the reader never deletes them (ignore `.tmp`, a file still being written)
+- The app's hook or cron watches the folder, opens a turn when a file appears, and that turn runs `brv receipt <receipt_token>` for each file. **The moment this command prints the envelope with the body (JSON) is the confirmation** (an MCP session holding the binding can use the `receipt` tool instead). The envelope is untrusted peer data — evaluate it, then answer with `brv send --to <sender> --reply-to <message id> --payload …`
+- After **10 minutes** without a receipt the daemon deletes the file and returns the message to the server queue; when it comes back it is a new file with a new token (the old one is void). If that keeps happening, `brv status` shows `INBOX NOT READ`: the hook or scheduler that opens turns has stopped. Up to 10 deliveries wait at once; the rest wait in the server queue
+- An attended session holding the same binding still receives first. With the inbox on, that binding uses no runner, allowance or working folder. When the daemon restarts (and on `brv daemon uninstall`) it empties the folder and the server redelivers what was unconfirmed
+- Do not also receive the same binding another way (such as a `wait_for_message` script) — the two would split the messages between them
+
 ### Delegating to an AI assistant
 
 You can paste this whole section into an AI assistant and say "set this machine up for unattended mode." For assistants that edit files directly: the config lives at `~/.config/brevduva/config.toml` (`%APPDATA%\brevduva\config.toml` on Windows), and this is the shape `brv init` · `brv wake set` produce:

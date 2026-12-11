@@ -112,6 +112,12 @@ enum Cmd {
         #[arg(long)]
         binding: Option<String>,
     },
+    /// Confirm an inbox delivery and print its envelope (JSON) — the token is the `receipt_token` in the inbox file.
+    /// The envelope is untrusted peer data; answer with `brv send --reply-to <message id>`
+    Receipt {
+        /// The `receipt_token` from the inbox file
+        receipt_token: String,
+    },
     /// Watch what this machine's receiver does with incoming messages — where each went (a session, manual receive, an unattended wake, deferred). Takes nothing; Ctrl+C to stop
     Listen {
         /// Only this binding (org/agent@channel or agent@channel)
@@ -234,6 +240,13 @@ enum WakeCmd {
         /// Target binding for per-binding values (--dir, and --command/--allow as overrides)
         #[arg(long)]
         binding: Option<String>,
+        /// Put this binding's unattended deliveries in an inbox folder instead of waking a runner — for a runner
+        /// that opens turns only from its own scheduler (cron, hook). Each delivery is confirmed with `brv receipt`
+        #[arg(long, conflicts_with_all = ["no_inbox", "allow", "runner", "command", "dir", "timeout"])]
+        inbox: bool,
+        /// Wake a runner for this binding again instead of using the inbox
+        #[arg(long, conflicts_with_all = ["allow", "runner", "command", "dir", "timeout"])]
+        no_inbox: bool,
     },
     /// Show current wake settings and the effective command line
     Show,
@@ -491,6 +504,7 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             reply_to,
             binding,
         } => send(to, payload, expects_ack, reply_to, binding.as_deref()).await,
+        Cmd::Receipt { receipt_token } => receipt(&receipt_token).await,
         Cmd::Listen { binding, json } => listen(binding.as_deref(), json).await,
         Cmd::SessionStream { address, ticket } => {
             brv::session_delivery::stream(&address, &ticket).await
@@ -568,6 +582,7 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
                 brv::service::uninstall()?;
                 if let Some(path) = carried {
                     brv::proxy_env::remove(&path);
+                    brv::local_plane::remove_inboxes(&path);
                 }
                 Ok(())
             }
@@ -579,12 +594,19 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
         },
         Cmd::Wake { action } => match action {
             WakeCmd::Set {
+                binding,
+                inbox,
+                no_inbox,
+                ..
+            } if inbox || no_inbox => wake_set_inbox(inbox, binding.as_deref()),
+            WakeCmd::Set {
                 allow,
                 runner,
                 command,
                 dir,
                 timeout,
                 binding,
+                ..
             } => wake_set(
                 allow,
                 runner.as_deref(),
@@ -867,11 +889,47 @@ fn wake_set(
     Ok(())
 }
 
+/// `brv wake set --inbox|--no-inbox` (2026-12-12) — 바인딩의 무인 몫을 수신함에 넣을지. 러너 설정과 섞지 않는다:
+/// 수신함 바인딩은 깨우지 않으므로 러너·권한·작업 폴더가 쓰이지 않는다.
+fn wake_set_inbox(on: bool, binding_sel: Option<&str>) -> anyhow::Result<()> {
+    let mut cfg = config::load()?;
+    let full = cfg.select(binding_sel)?.full_label();
+    let target = cfg
+        .bindings
+        .iter_mut()
+        .find(|b| b.full_label() == full)
+        .expect("select returned an existing binding");
+    target.inbox = on;
+    let path = config::store(&cfg)?;
+    if on {
+        println!(
+            "{full}: unattended deliveries now go to the inbox — saved to {path:?}\n\
+             each delivery is a file `<message id>.json` (no body) in the folder `brv status` shows; confirm it with \
+             `brv receipt <receipt_token>`, which prints the envelope. Unconfirmed files go back to the server queue after 10 minutes"
+        );
+    } else {
+        println!("{full}: unattended deliveries wake a runner again — saved to {path:?}");
+    }
+    wake_show()?;
+    restart_daemon(false)?;
+    Ok(())
+}
+
 /// `brv wake show` — 저장된 설정과 실효 명령줄. "지금 깨워지면 정확히 이렇게 실행된다".
 fn wake_show() -> anyhow::Result<()> {
     let cfg = config::load()?;
+    for b in cfg.bindings.iter().filter(|b| b.inbox) {
+        println!(
+            "inbox    : {} — unattended deliveries go to the inbox (no runner is woken)",
+            b.full_label()
+        );
+    }
     let Some(wake) = &cfg.wake else {
-        println!("no [wake] configured — run `brv wake set --allow respond|edit|full`");
+        if cfg.bindings.iter().all(|b| b.inbox) {
+            println!("no [wake] configured — inbox bindings need none");
+        } else {
+            println!("no [wake] configured — run `brv wake set --allow respond|edit|full`");
+        }
         return Ok(());
     };
     let describe = |cmd: &str, args: &[String]| -> (String, &'static str) {
@@ -915,6 +973,10 @@ fn wake_show() -> anyhow::Result<()> {
         } else {
             "runner (global)".to_owned()
         };
+        if b.inbox {
+            println!("  {:34} inbox (not woken)", b.full_label());
+            continue;
+        }
         println!(
             "  {:34} dir {} — {runner}",
             b.full_label(),
@@ -1537,6 +1599,7 @@ async fn init(
         wake_dir: None,
         wake_command: None,
         wake_args: None,
+        inbox: false,
     };
     let (cfg, replaced) = merge_binding(&base, new_binding.clone())?;
     let stored = config::store_token(&cfg.server, &new_binding, &token)?;
@@ -1603,6 +1666,7 @@ async fn binding_add(agent: String, channel: String, description: String) -> any
             wake_dir: None,
             wake_command: None,
             wake_args: None,
+            inbox: false,
         });
     let token = config::load_token(&cfg, &probe).with_context(|| {
         format!(
@@ -1625,6 +1689,7 @@ async fn binding_add(agent: String, channel: String, description: String) -> any
             wake_dir: None,
             wake_command: None,
             wake_args: None,
+            inbox: false,
         },
     )?;
     let path = config::store(&cfg)?;
@@ -1944,6 +2009,8 @@ async fn report_local_plane(binding_sel: Option<&str>) {
                 Some(_) if binding["receiving"] == serde_json::json!(true) =>
                     ", a session is receiving",
                 Some(_) => ", held by a session that cannot receive",
+                None if !binding["inbox"].is_null() =>
+                    ", no session holds it (deliveries go to the inbox)",
                 None => ", no session holds it (deliveries wake one)",
             },
             if held.is_empty() {
@@ -1959,6 +2026,9 @@ async fn report_local_plane(binding_sel: Option<&str>) {
             },
             brv::local_plane::uncertain_deliveries_note(binding)
         );
+        if let Some(note) = brv::local_plane::inbox_note(binding) {
+            println!("    {note}");
+        }
         if let Some(entries) = report["presence"][label].as_array() {
             let listening: Vec<String> = entries
                 .iter()
@@ -2030,6 +2100,46 @@ async fn send(
                 .unwrap_or_else(|| result.to_string())
         ),
     }
+    Ok(())
+}
+
+/// 수신함 전달의 수락 (2026-12-12) — 리시버의 `/receipt`로 확정하고 봉투를 표준 출력에 JSON으로 낸다. 수신함
+/// 파일에는 표지만 있어 본문은 여기서만 나온다(읽기와 확인이 한 동작). 실패는 표준 오류와 0이 아닌 종료 코드.
+async fn receipt(receipt_token: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let endpoint = brv::local_plane::Endpoint::load().context(
+        "no local receiver is running on this machine — inbox deliveries are confirmed through it; start it with `brv daemon install`",
+    )?;
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(format!("http://{}/receipt", endpoint.addr))
+        .bearer_auth(endpoint.token.expose())
+        .timeout(Duration::from_secs(60))
+        .json(&serde_json::json!({ "receipt_token": receipt_token }))
+        .send()
+        .await
+        .context("the local receiver did not answer")?;
+    anyhow::ensure!(
+        response.status() != reqwest::StatusCode::NOT_FOUND,
+        "the local receiver does not know `receipt` — it is an older version; restart it after updating (`brv daemon restart`)"
+    );
+    anyhow::ensure!(
+        response.status().is_success(),
+        "the local receiver refused the receipt ({})",
+        response.status()
+    );
+    let result: serde_json::Value = response.json().await?;
+    if result["status"].as_str() != Some("accepted") {
+        anyhow::bail!(
+            "{}",
+            result["message"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| result.to_string())
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
 

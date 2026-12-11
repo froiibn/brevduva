@@ -85,6 +85,8 @@ pub trait SessionHandler: Send + Sync + 'static {
     fn status(&self) -> BoxFuture<'_, Value>;
     /// 운영자 발행 — `brv send`. 리시버가 쥔 접속으로 보낸다(P2, 8단계).
     fn publish(&self, body: Value) -> BoxFuture<'_, Value>;
+    /// 운영자 수락 — `brv receipt`. 수신함 전달의 표로 확정하고 봉투를 돌려준다(2026-12-12).
+    fn receipt(&self, body: Value) -> BoxFuture<'_, Value>;
     /// 운영자 관찰 — `brv listen`. 리시버의 판단을 흘려 보일 뿐 아무것도 가져가지 않는다(17단계).
     fn tap(&self) -> tokio::sync::broadcast::Receiver<Value>;
 }
@@ -230,6 +232,20 @@ async fn route(state: Arc<LocalHttp>, request: Request<hyper::body::Incoming>) -
             Err(_) => text(StatusCode::BAD_REQUEST, "the publish body must be JSON"),
         };
     }
+    // 운영자 수락 — `brv receipt <표>`(2026-12-12). 수신함 전달은 세션이 없어 운영자 경로로 확정한다.
+    if request.uri().path() == "/receipt" {
+        if request.method() != Method::POST {
+            return text(StatusCode::METHOD_NOT_ALLOWED, "use POST");
+        }
+        let body = match request.into_body().collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return text(StatusCode::BAD_REQUEST, "could not read the request body"),
+        };
+        return match serde_json::from_slice::<Value>(&body) {
+            Ok(body) => json_response(StatusCode::OK, &state.handler.receipt(body).await, None),
+            Err(_) => text(StatusCode::BAD_REQUEST, "the receipt body must be JSON"),
+        };
+    }
     // 운영자 관찰 — `brv listen`(2026-09-11 확정, 17단계). 리시버가 받은 메시지와 행선지를 줄 단위 JSON으로
     // 흘린다. 서버에 붙지 않고 아무것도 가져가지 않는다(P2) — 옛 `listen`은 JOIN해 받은 것을 소비했다.
     if request.uri().path() == "/listen" {
@@ -242,7 +258,7 @@ async fn route(state: Arc<LocalHttp>, request: Request<hyper::body::Incoming>) -
     if request.uri().path() != "/mcp" {
         return text(
             StatusCode::NOT_FOUND,
-            "the local receiver serves /mcp, /status, /publish and /listen",
+            "the local receiver serves /mcp, /status, /publish, /receipt and /listen",
         );
     }
     match *request.method() {
@@ -523,6 +539,10 @@ mod tests {
 
         fn publish(&self, body: Value) -> BoxFuture<'_, Value> {
             Box::pin(async move { json!({"status": "sent", "echo": body}) })
+        }
+
+        fn receipt(&self, body: Value) -> BoxFuture<'_, Value> {
+            Box::pin(async move { json!({"status": "accepted", "echo": body}) })
         }
 
         fn attach(&self, spec: AttachSpec, sink: Sink) -> SessionId {
@@ -909,6 +929,39 @@ mod tests {
         assert_eq!(rendered["params"]["content"], "check");
         assert_eq!(rendered["params"]["meta"]["receipt_token"], "t");
         assert!(rendered.get("id").is_none(), "알림에는 id가 없다");
+    }
+
+    /// `brv receipt`의 경로(2026-12-12) — 토큰 없이는 남의 수신함을 확정할 수 없고, POST만 받는다.
+    #[tokio::test]
+    async fn the_operator_receipt_path_requires_the_token_and_post() {
+        let h = start().await;
+        let base = h.base.trim_end_matches("/mcp").to_owned();
+        let body = json!({"receipt_token": "abc"});
+        let refused = client()
+            .post(format!("{base}/receipt"))
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(refused.status(), 401);
+        let wrong_method = client()
+            .get(format!("{base}/receipt"))
+            .bearer_auth(h.token.expose())
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(wrong_method.status(), 405);
+        let accepted: Value = client()
+            .post(format!("{base}/receipt"))
+            .bearer_auth(h.token.expose())
+            .json(&body)
+            .send()
+            .await
+            .expect("send")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(accepted["echo"], body);
     }
 
     #[tokio::test]
