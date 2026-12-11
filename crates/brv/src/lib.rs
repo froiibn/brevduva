@@ -23,8 +23,10 @@ pub mod local_plane;
 pub mod macos_bundle;
 pub mod manage;
 pub mod mcp;
+pub mod proxy_env;
 pub mod runners;
 pub mod service;
 pub mod session_delivery;
 #[cfg(windows)]
 pub mod winspawn;
+mod ws_proxy;

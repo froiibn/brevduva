@@ -558,7 +558,7 @@ pub(crate) fn write_secret_file(path: &Path, content: &str) -> anyhow::Result<()
     if staged.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    staged.with_context(|| format!("token file write failed at {path:?}"))
+    staged.with_context(|| format!("secret file write failed at {path:?}"))
 }
 
 /// 이 플랫폼·바이너리에서 OS 키체인을 **주 저장소**로 써도 되는가 — 아니면 토큰 파일이 주다.

@@ -742,6 +742,9 @@ pub fn install(config: Option<&str>) -> anyhow::Result<()> {
             "install".to_owned(),
             "--config".to_owned(),
             config_path.to_string_lossy().into_owned(),
+            // 프록시 변수는 승격 전의 이 프로세스(사용자 셸)가 이미 옮겼다 — 승격된 쪽의 환경은
+            // 셸과 다를 수 있어(세션에만 둔 변수가 빠진다) 다시 옮기면 지워 버린다
+            "--elevated".to_owned(),
         ];
         println!(
             "registering the Windows service needs administrator rights — approve the prompt (once)"

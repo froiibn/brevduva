@@ -20,13 +20,11 @@ use brevduva_protocol::{
 };
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Map, Value};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+use crate::ws_proxy::Ws;
 
 /// 유휴 파킹 기본값 — ack_wait(기본 30s)×포이즌 임계(5)로 격리되기 한참 전에 자리를 내려놓는다.
 pub const DEFAULT_IDLE_PARK: Duration = Duration::from_secs(60);
@@ -1264,7 +1262,8 @@ async fn actor(
                     }
                     continue;
                 }
-                tracing::warn!(error = %e, attempt, "connect failed");
+                // 원인 사슬까지 (2026-12-12) — 바깥 문맥만으로는 프록시가 무엇이라 답했는지(407 등) 안 보인다
+                tracing::warn!(error = %format_args!("{e:#}"), attempt, "connect failed");
                 state.set_state(ClientState::Reconnecting {
                     attempt,
                     reason: format!("{e:#}"),
@@ -1586,9 +1585,8 @@ async fn standby_until_free(opts: &ClientOptions, cmds: &mpsc::Receiver<Cmd>) ->
 
 /// 접속 + JOIN(멱등, 13.2). JOIN OK 이전에 도착한 DELIVER는 backlog로 넘긴다.
 async fn connect_and_join(state: &mut Actor) -> anyhow::Result<(Ws, Vec<ServerFrame>)> {
-    let (mut ws, _) = connect_async(ws_url(&state.opts.server))
-        .await
-        .context("ws connect")?;
+    // 프록시 환경이면 HTTP 요청과 같은 규칙으로 CONNECT 터널을 거친다 (ws_proxy, 2026-12-12)
+    let mut ws = crate::ws_proxy::connect(&ws_url(&state.opts.server)).await?;
     let join_seq = state.next_seq();
     let caps = Capabilities {
         agent: Ident::parse(&state.opts.agent).context("agent name")?,

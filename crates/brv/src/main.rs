@@ -278,6 +278,9 @@ enum DaemonCmd {
         /// Absolute path to the config file this service uses (default: OS path) — for multiple profiles
         #[arg(long)]
         config: Option<String>,
+        /// (windows) set by the elevated re-run of install — the user's shell already carried its proxy settings
+        #[arg(long, hide = true)]
+        elevated: bool,
     },
     /// Unregister the OS service
     Uninstall,
@@ -318,6 +321,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(c) = config {
                 config::set_path_override(c.into());
             }
+            adopt_carried_proxy_env();
             init_service_file_tracing()?;
             return brv::service::service_run(wake_user.clone());
         }
@@ -331,8 +335,17 @@ fn main() -> anyhow::Result<()> {
     // macOS 앱 묶음 설치 (2026-09-22): launchd가 SMAppService 등록으로 띄운 데몬은 봉인된 plist에서
     // PATH·프로필·로그 경로를 받지 못한다 — 표지 파일의 값을 입고 같은 pid로 다시 실행된다.
     // 런타임·스레드가 생기기 전에 한다 (위 윈도우 서비스 모드와 같은 이유). 해당 없으면 그냥 지나간다
-    if matches!(&cli.cmd, Cmd::Daemon { action: None, .. }) {
+    if let Cmd::Daemon {
+        action: None,
+        config,
+    } = &cli.cmd
+    {
         brv::macos_bundle::adopt_service_env();
+        // 포그라운드 프로필 고정은 async_main에서도 하지만, 프록시 변수는 스레드가 생기기 전에 입어야 한다
+        if let Some(c) = config {
+            config::set_path_override(c.into());
+        }
+        adopt_carried_proxy_env();
     }
 
     // stdout은 MCP 프로토콜 전용일 수 있다 — 로그는 항상 stderr로
@@ -343,6 +356,19 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
     tokio::runtime::Runtime::new()?.block_on(async_main(cli.cmd))
+}
+
+/// 서비스가 `brv daemon install`·`restart`를 실행한 셸에서 옮겨 받은 프록시 변수를 입는다
+/// (2026-12-12, `proxy_env`). 자기 환경에 이미 있는 값은 그대로 둔다. 런타임·스레드가 생기기
+/// 전에만 부른다 — 환경 쓰기가 안전한 유일한 시점이다.
+fn adopt_carried_proxy_env() {
+    let Ok(config_path) = config::config_path() else {
+        return;
+    };
+    for (name, value) in brv::proxy_env::to_adopt(&config_path, |n| std::env::var(n).ok()) {
+        // SAFETY: main()의 런타임 진입 전, 다른 스레드가 없을 때만 부른다(호출부 두 곳 참조)
+        unsafe { std::env::set_var(name, value) };
+    }
 }
 
 /// 서비스 프로세스의 로그 초기화 — stderr가 갈 곳이 없어 설정 디렉터리의 파일로.
@@ -527,8 +553,24 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
                 )
                 .await
             }
-            Some(DaemonCmd::Install { config }) => brv::service::install(config.as_deref()),
-            Some(DaemonCmd::Uninstall) => brv::service::uninstall(),
+            Some(DaemonCmd::Install { config, elevated }) => {
+                if !elevated {
+                    let target = match &config {
+                        Some(c) => std::path::PathBuf::from(c),
+                        None => config::config_path()?,
+                    };
+                    brv::proxy_env::carry_and_report(&target);
+                }
+                brv::service::install(config.as_deref())
+            }
+            Some(DaemonCmd::Uninstall) => {
+                let carried = config::config_path().ok();
+                brv::service::uninstall()?;
+                if let Some(path) = carried {
+                    brv::proxy_env::remove(&path);
+                }
+                Ok(())
+            }
             Some(DaemonCmd::Restart) => restart_daemon(true),
             Some(DaemonCmd::Pause { duration }) => pause_daemon(&duration),
             Some(DaemonCmd::Resume) => resume_daemon(),
@@ -1113,6 +1155,9 @@ async fn enroll_init(
     if service {
         println!("attended use is ready — the receiver service picked up the new binding");
     } else if attended_only || interactive {
+        if let Ok(path) = config::config_path() {
+            brv::proxy_env::carry_and_report(&path);
+        }
         match brv::service::install(None) {
             Ok(()) => println!(
                 "attended use is ready — sessions attach to the receiver service (unattended wake stays off)"
@@ -1205,6 +1250,9 @@ async fn setup_unattended(
         return Ok(());
     }
     println!();
+    if let Ok(path) = config::config_path() {
+        brv::proxy_env::carry_and_report(&path);
+    }
     match brv::service::install(None) {
         Ok(()) => {
             println!("unattended receiving is on — messages wake the runner while you're away")
@@ -1639,6 +1687,14 @@ fn restart_daemon(explicit: bool) -> anyhow::Result<()> {
             env!("CARGO_PKG_VERSION")
         );
     }
+    // 셸의 프록시 변수를 서비스로 (2026-12-12, proxy_env) — 설치 한 줄·설정 변경도 이 길로 온다
+    // 대상은 등록된 서비스의 프로필 — 셸의 BREVDUVA_CONFIG가 다른 프로필을 가리켜도 서비스 쪽에 적는다
+    if brv::service::registered()
+        && let Some(path) =
+            brv::service::registered_config_path().or_else(|| config::config_path().ok())
+    {
+        brv::proxy_env::carry_and_report(&path);
+    }
     let restarted = brv::service::restart();
     match &restarted {
         Ok(true) => println!("daemon restarted (OS service) — changes are live"),
@@ -1772,6 +1828,13 @@ async fn status(binding_sel: Option<&str>) -> anyhow::Result<()> {
         .get(format!("{}/healthz", cfg.server.trim_end_matches('/')))
         .send()
         .await;
+    let carried = brv::proxy_env::saved(&config::config_path()?);
+    if !carried.is_empty() {
+        println!(
+            "proxy (service, carried from the shell): {}",
+            brv::proxy_env::describe(&carried)
+        );
+    }
     match health {
         Ok(resp) if resp.status().is_success() => println!("server: OK"),
         Ok(resp) => println!("server: unexpected response ({})", resp.status()),

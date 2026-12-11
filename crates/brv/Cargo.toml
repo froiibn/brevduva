@@ -22,7 +22,9 @@ getrandom = "0.3.4"
 bytes = "1.12.1"
 http-body-util = "0.1.5"
 hyper = { version = "1.11.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.20", features = ["tokio"] }
+# client-proxy (2026-12-12): 서버 WS도 reqwest와 같은 프록시 판정기(`Matcher`)를 쓴다 —
+# reqwest가 이미 켜 둔 기능이라 새 공급망이 아니다
+hyper-util = { version = "0.1.20", features = ["tokio", "client-proxy"] }
 keyring = "4.1.6"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
