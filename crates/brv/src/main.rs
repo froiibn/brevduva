@@ -573,7 +573,7 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
                         Some(c) => std::path::PathBuf::from(c),
                         None => config::config_path()?,
                     };
-                    brv::proxy_env::carry_and_report(&target);
+                    brv::proxy_env::carry_and_report(&target, brv::proxy_env::Missing::Remove);
                 }
                 brv::service::install(config.as_deref())
             }
@@ -1218,7 +1218,7 @@ async fn enroll_init(
         println!("attended use is ready — the receiver service picked up the new binding");
     } else if attended_only || interactive {
         if let Ok(path) = config::config_path() {
-            brv::proxy_env::carry_and_report(&path);
+            brv::proxy_env::carry_and_report(&path, brv::proxy_env::Missing::Keep);
         }
         match brv::service::install(None) {
             Ok(()) => println!(
@@ -1313,7 +1313,7 @@ async fn setup_unattended(
     }
     println!();
     if let Ok(path) = config::config_path() {
-        brv::proxy_env::carry_and_report(&path);
+        brv::proxy_env::carry_and_report(&path, brv::proxy_env::Missing::Keep);
     }
     match brv::service::install(None) {
         Ok(()) => {
@@ -1753,12 +1753,18 @@ fn restart_daemon(explicit: bool) -> anyhow::Result<()> {
         );
     }
     // 셸의 프록시 변수를 서비스로 (2026-12-12, proxy_env) — 설치 한 줄·설정 변경도 이 길로 온다
-    // 대상은 등록된 서비스의 프로필 — 셸의 BREVDUVA_CONFIG가 다른 프로필을 가리켜도 서비스 쪽에 적는다
+    // 대상은 등록된 서비스의 프로필 — 셸의 BREVDUVA_CONFIG가 다른 프로필을 가리켜도 서비스 쪽에 적는다.
+    // 셸에 없는 값을 지우는 것은 `brv daemon restart`(explicit)뿐 — 설정 변경은 훅·크론에서도 실행된다
     if brv::service::registered()
         && let Some(path) =
             brv::service::registered_config_path().or_else(|| config::config_path().ok())
     {
-        brv::proxy_env::carry_and_report(&path);
+        let missing = if explicit {
+            brv::proxy_env::Missing::Remove
+        } else {
+            brv::proxy_env::Missing::Keep
+        };
+        brv::proxy_env::carry_and_report(&path, missing);
     }
     let restarted = brv::service::restart();
     match &restarted {

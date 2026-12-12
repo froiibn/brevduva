@@ -418,8 +418,8 @@ pub fn install(config: Option<&str>) -> anyhow::Result<()> {
         .join("user");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(format!("{SERVICE_NAME}.service")), unit)?;
-    run_cmd("systemctl", &["--user", "daemon-reload"])?;
-    run_cmd("systemctl", &["--user", "enable", "--now", SERVICE_NAME])?;
+    systemctl_user(&["daemon-reload"])?;
+    systemctl_user(&["enable", "--now", SERVICE_NAME])?;
     // linger: 사용자 매니저가 부팅 시(로그인 없이) 뜨게 — 없으면 SSH/로그인 후에만 기동
     if run_cmd("loginctl", &["enable-linger"]).is_err() {
         let user = std::env::var("USER").unwrap_or_default();
@@ -437,7 +437,7 @@ pub fn install(config: Option<&str>) -> anyhow::Result<()> {
 pub fn uninstall() -> anyhow::Result<()> {
     use anyhow::Context as _;
     // 정지 실패(이미 없음 등)는 무시 — 목표는 제거의 멱등성
-    let _ = run_cmd("systemctl", &["--user", "disable", "--now", SERVICE_NAME]);
+    let _ = systemctl_user(&["disable", "--now", SERVICE_NAME]);
     let unit = dirs::config_dir()
         .context("cannot resolve config dir")?
         .join("systemd")
@@ -446,7 +446,7 @@ pub fn uninstall() -> anyhow::Result<()> {
     if unit.exists() {
         std::fs::remove_file(&unit)?;
     }
-    let _ = run_cmd("systemctl", &["--user", "daemon-reload"]);
+    let _ = systemctl_user(&["daemon-reload"]);
     println!("unregistered: {SERVICE_NAME}");
     Ok(())
 }
@@ -464,8 +464,59 @@ pub fn restart() -> anyhow::Result<bool> {
     if !unit.exists() {
         return Ok(false);
     }
-    run_cmd("systemctl", &["--user", "restart", SERVICE_NAME])?;
+    systemctl_user(&["restart", SERVICE_NAME])?;
     Ok(true)
+}
+
+/// `systemctl --user <args>` — 사용자 매니저에 닿을 런타임 폴더를 채워서 부른다.
+///
+/// 2026-12-12 실사고(maron, 앱 호스트의 훅에서 `brv wake set --inbox`): systemctl은 사용자 매니저를
+/// `$XDG_RUNTIME_DIR` 아래 소켓으로 찾는데, 로그인 세션이 아닌 곳(앱 호스트의 훅·크론·`su`)에는 그 변수가
+/// 없다 — systemctl이 "Failed to connect to bus: No medium found"로 거부했고 설정 변경 뒤 재기동이 안 돼
+/// 사용자가 손으로 `systemctl --user restart`를 쳐야 했다(수칙 8). 매니저가 돌고 있으면 그 폴더는 로그인
+/// 여부와 상관없이 `/run/user/<uid>`에 있다(linger) — 변수가 비었을 때만 그 경로를 채운다.
+#[cfg(target_os = "linux")]
+fn systemctl_user(args: &[&str]) -> anyhow::Result<()> {
+    let uid = rustix::process::getuid().as_raw();
+    let runtime = user_runtime_dir(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), uid, |p| {
+        p.is_dir()
+    })
+    .map_err(anyhow::Error::msg)?;
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.arg("--user").args(args);
+    if let Some(dir) = runtime {
+        cmd.env("XDG_RUNTIME_DIR", dir);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| anyhow::anyhow!("failed to run systemctl — is it installed? ({e})"))?;
+    anyhow::ensure!(
+        status.success(),
+        "systemctl --user {args:?} failed ({status})"
+    );
+    Ok(())
+}
+
+/// systemctl에 넘길 `XDG_RUNTIME_DIR` — `None`이면 지금 값을 그대로 둔다, `Err`는 사용자 매니저가 없다는
+/// 사람이 읽는 설명. 판정만 떼어 둔 것은 어느 OS에서든 시험하려고.
+#[cfg(any(target_os = "linux", test))]
+fn user_runtime_dir(
+    current: Option<&std::ffi::OsStr>,
+    uid: u32,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if current.is_some_and(|v| !v.is_empty()) {
+        return Ok(None);
+    }
+    let dir = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    if exists(&dir) {
+        return Ok(Some(dir));
+    }
+    Err(format!(
+        "the systemd user manager is not running for this user ({} is missing and XDG_RUNTIME_DIR is unset) — \
+         run `sudo loginctl enable-linger $USER` once so it runs without a login, then retry",
+        dir.display()
+    ))
 }
 
 // ---------------------------------------------------------------- macOS: LaunchAgent
@@ -1098,6 +1149,33 @@ pub fn restart() -> anyhow::Result<bool> {
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    /// 2026-12-12 (maron 실사고, 수칙 8): 훅·크론처럼 `XDG_RUNTIME_DIR`이 없는 곳에서도 systemctl이 사용자 매니저를
+    /// 찾게 `/run/user/<uid>`를 채운다. 값이 있으면 건드리지 않고, 매니저가 없으면 linger를 안내한다.
+    #[test]
+    fn systemctl_finds_the_user_manager_without_a_login_session() {
+        let yes = |_: &std::path::Path| true;
+        let no = |_: &std::path::Path| false;
+        assert_eq!(
+            user_runtime_dir(None, 1000, yes),
+            Ok(Some(std::path::PathBuf::from("/run/user/1000")))
+        );
+        assert_eq!(
+            user_runtime_dir(Some(std::ffi::OsStr::new("")), 1000, yes),
+            Ok(Some(std::path::PathBuf::from("/run/user/1000"))),
+            "an empty value is as good as unset"
+        );
+        assert_eq!(
+            user_runtime_dir(Some(std::ffi::OsStr::new("/run/user/1000")), 1000, no),
+            Ok(None),
+            "a value the shell already has is left alone"
+        );
+        let err = user_runtime_dir(None, 1000, no).unwrap_err();
+        assert!(
+            err.contains("/run/user/1000") && err.contains("enable-linger"),
+            "{err}"
+        );
+    }
 
     /// 2026-09-14 (P8, 수칙 9): 비켜 둘 이름 `brv.old`가 이미 있어도(직전 갱신의 잔재) 새 파일을 비켜 두는 데 실패하지
     /// 않는다 — 지울 수 있으면 그 이름을 다시 쓰고, 어느 이름이든 나중에 청소 대상이다.
